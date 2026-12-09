@@ -1306,6 +1306,64 @@ class ERDiagramManager(QWidget):
         self._current_diagram = diagram
         self._load_diagram_list()
         self._load_diagram(diagram.id)
+        self._offer_workspaces_for(diagram)
+
+    @staticmethod
+    def sibling_workspaces(config_db, diagram) -> list:
+        """Workspaces holding another diagram of the same connection and
+        database as `diagram`, by name, each once."""
+        found = {}
+        for other in config_db.get_er_diagrams_by_connection(diagram.connection_id):
+            if other.id == diagram.id:
+                continue
+            if (other.database_name or "") != (diagram.database_name or ""):
+                continue
+            for ws in config_db.get_er_diagram_workspaces(other.id):
+                found.setdefault(ws.id, ws)
+        return sorted(found.values(), key=lambda ws: (ws.name or "").lower())
+
+    def _offer_workspaces_for(self, diagram):
+        """A workspace links its diagrams one by one: a diagram created later
+        on the same database is not in it. Offer to add the new diagram to the
+        workspaces that already hold its siblings."""
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QCheckBox
+
+        config_db = get_config_db()
+        try:
+            workspaces = self.sibling_workspaces(config_db, diagram)
+        except Exception as e:
+            logger.warning(f"Could not look up workspaces for the new diagram: {e}")
+            return
+        if not workspaces:
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("er_attach_title"))
+        layout = QVBoxLayout(dialog)
+        prompt = QLabel(tr("er_attach_prompt", name=diagram.name))
+        prompt.setWordWrap(True)
+        layout.addWidget(prompt)
+        boxes = []
+        for ws in workspaces:
+            box = QCheckBox(ws.name)
+            box.setChecked(True)
+            layout.addWidget(box)
+            boxes.append((box, ws))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(tr("er_attach_ok"))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("er_attach_skip"))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        chosen = [ws for box, ws in boxes if box.isChecked()]
+        for ws in chosen:
+            config_db.add_er_diagram_to_workspace(ws.id, diagram.id)
+        if chosen:
+            self._refresh_workspaces_of(diagram.id)
 
     def _add_tables(self):
         """Add tables to the current diagram."""

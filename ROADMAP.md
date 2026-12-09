@@ -1,6 +1,6 @@
 # DataForge Studio - Roadmap & Analyse
 
-**Version**: 0.6.23
+**Version**: 0.6.24
 **Objectif**: POC v0.9.xx / Production v1.0
 **Date d'analyse**: Janvier 2025 (initiale) / Fevrier 2026 (audit #2) / Mars 2026 (audits #3, #4 & #5) / Avril 2026 (audits #6, #7 & #8) / Aout 2026 (audit #9)
 
@@ -872,7 +872,9 @@ Avril 2026
 |-- ER diagrams: obstacle-aware link routing (R8-R13, new U form), hand-routed link marker + fallback to auto, add referenced tables, undo (Ctrl+Z), group deletion with tables
 |-- v0.6.22
 |-- ER diagrams: anchor order follows real link shapes and hand-routed links, FK badges (circle / square), resize from any edge; workspaces show the source of each diagram
-|-- v0.6.23 (actuel)
+|-- v0.6.23
+|-- ER diagrams: a new diagram is offered the workspaces of its siblings
+|-- v0.6.24 (actuel)
 ```
 
 ### Projection (estimee)
@@ -907,7 +909,7 @@ S2 2026
 
 ## Conclusion
 
-DataForge Studio est une **application bien architecturee** avec un potentiel solide. Depuis Decembre 2025, le developpement est intensif avec ~140 commits en 4 mois, portant le projet de v0.2.0 a v0.6.23.
+DataForge Studio est une **application bien architecturee** avec un potentiel solide. Depuis Decembre 2025, le developpement est intensif avec ~140 commits en 4 mois, portant le projet de v0.2.0 a v0.6.24.
 
 **Score global (audit #8): 8.4/10** (-0.2 vs audit #7) — Progression fonctionnelle forte (ER Diagrams aboutis, workspace partage EVO-4, refactor icones SVG-only) mais introduction du critere #12 (conformite au theme) revele une dette visuelle: 54 `QColor("#...")`, 34 `background-color: #`, 77 `color: #` hardcodes dans le code. Les nouveaux composants custom-paint (ER Diagram) ne passent pas par `theme_bridge` et ne se reabonnent pas a `theme_changed`. Trois palettes de log sont triplees a l'identique (log_panel, file_viewer_widget, file_content_handler).
 

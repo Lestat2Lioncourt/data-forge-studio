@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.24] - 2026-12-09
+
+### Added
+- **A new diagram is offered the workspaces of its siblings.** A workspace
+  links its diagrams one by one, so a diagram created later on the same
+  database was not in it. On creation, the workspaces holding other diagrams
+  of that connection and database are listed, ticked, to add it in one click
+
 ## [0.6.23] - 2026-12-09
 
 ### Fixed

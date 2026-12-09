@@ -813,3 +813,22 @@ class TestUngroupedFksOfOnePair:
         assert len(sc._relationship_lines) == 4
         assert crossing_pairs(sc) == 0
         assert_orthogonal(sc)
+
+
+class TestOfferWorkspacesForANewDiagram:
+    """A new diagram is offered the workspaces of its siblings on the same base."""
+
+    def test_only_workspaces_of_diagrams_of_the_same_database(self):
+        from types import SimpleNamespace as NS
+        from dataforge_studio.database.models import ERDiagram
+        from dataforge_studio.ui.managers.er_diagram_manager import ERDiagramManager
+        new = ERDiagram(name='new', connection_id='c', database_name='DWH')
+        same1 = ERDiagram(name='a', connection_id='c', database_name='DWH')
+        same2 = ERDiagram(name='b', connection_id='c', database_name='DWH')
+        other_db = ERDiagram(name='x', connection_id='c', database_name='STAGING')
+        links = {same1.id: [NS(id='w2', name='Ventes'), NS(id='w1', name='achats')],
+                 same2.id: [NS(id='w2', name='Ventes')],
+                 other_db.id: [NS(id='w3', name='Autre')], new.id: [NS(id='w9', name='Z')]}
+        db = NS(get_er_diagrams_by_connection=lambda cid: [new, same1, same2, other_db],
+                get_er_diagram_workspaces=lambda did: links.get(did, []))
+        assert [w.id for w in ERDiagramManager.sibling_workspaces(db, new)] == ['w1', 'w2']
