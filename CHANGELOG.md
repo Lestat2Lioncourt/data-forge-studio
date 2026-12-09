@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.23] - 2026-12-09
+
+### Fixed
+- **Links leaving one edge crossed each other after a group was moved**
+  (`fact_Ritm` diagram). The order of the anchors on an edge now follows the
+  real shape of the links rerouted around a table, and takes the hand-routed
+  links of that edge into account; a path that crosses a link is searched
+  again on either side of it; and a path squeezed between unrelated tables
+  gives way to the next form when that one has room
+- **Ungrouped FKs between the same two tables crossed each other** when drawn
+  as an L (`fact_Ritm → dim_TimeSlot` with "Group FKs" off): both edges
+  ordered them by name. The order on the source edge now follows from the
+  order on the target edge
+- **Dragging a link past the corner of its table sent the anchor to the middle
+  of the new edge.** It now lands just round the corner it was dragged past
+- **Renaming a diagram was not reflected in the workspaces holding it**: the
+  workspace tree and the preview tabs kept the former name until reloaded. The
+  link itself is by id and was never lost
+
+### Changed
+- **Diagram link badges tell a composite FK from grouped FKs**: a circle for
+  several FKs grouped on one link (what "Group FKs" splits), a square for one
+  composite FK (its number of columns), a circle in a square for a group
+  holding a composite FK. Both used the same circle, so ungrouping seemed to
+  work on some links only
+- **Diagram tables and groups resize from the four edges and corners**, not
+  only the right and bottom ones. The opposite edge stays where it is.
+  A group resized by its left or top edge carries the tables it frames,
+  which stay anchored to its top-left corner: the room opens on the right or
+  at the bottom
+- **A workspace shows where each diagram comes from** — connection and
+  database. With diagrams from several sources they are grouped under their
+  source: two diagrams of the same name (test / production) could not be told
+  apart, the connection was never shown and the database not always
+- **Workspace list**: a workspace shows the expand marker — it unfolds into its
+  resources but nothing said so — and its name is written larger than the
+  resources under it
+
 ## [0.6.22] - 2026-12-09
 
 ### Fixed

@@ -49,7 +49,7 @@ Les **lignes orange** representent les relations FK entre les tables, avec une *
 
 ### Redimensionner une table
 
-Si une table a beaucoup de colonnes, elle dispose d'un **scroll interne**. Vous pouvez aussi la **redimensionner** en faisant glisser la poignee en bas a droite (petit triangle gris).
+Si une table a beaucoup de colonnes, elle dispose d'un **scroll interne**. Vous pouvez aussi la **redimensionner** en faisant glisser la poignee en bas a droite (petit triangle gris), ou n'importe lequel de ses quatre bords et coins : le bord oppose ne bouge pas. Les groupes se redimensionnent de la meme facon.
 
 ### Ajuster les lignes FK
 

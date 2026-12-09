@@ -918,6 +918,20 @@ class ERDiagramManager(QWidget):
             self._current_diagram.name = name
         self._load_diagram_list()
         self._refresh_dirty_indicator()
+        self._refresh_workspaces_of(diagram_id)
+
+    def _refresh_workspaces_of(self, diagram_id: str):
+        """Redraw the diagram wherever a workspace shows it. The link is by
+        id, so it survives a rename — but the workspace tree and the preview
+        tabs were built with the former name and nothing told them."""
+        mgr = getattr(self, '_workspace_manager', None)
+        if mgr is not None and hasattr(mgr, 'refresh_workspace'):
+            for ws in get_config_db().get_er_diagram_workspaces(diagram_id):
+                try:
+                    mgr.refresh_workspace(ws.id, select_and_expand=False)
+                except Exception as e:
+                    logger.warning(f"Could not refresh workspace {ws.id}: {e}")
+        self.refresh_previews()
 
     def _iter_diagram_items(self):
         """Yield every leaf item (those carrying a diagram id)."""

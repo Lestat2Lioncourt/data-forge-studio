@@ -199,7 +199,8 @@ class WorkspaceManager(QWidget):
         self.workspace_tree = QTreeWidget()
         self.workspace_tree.setHeaderHidden(True)
         self.workspace_tree.setIndentation(20)
-        self.workspace_tree.setRootIsDecorated(False)
+        # A workspace unfolds into its resources: it shows the expand marker
+        self.workspace_tree.setRootIsDecorated(True)
         self.workspace_tree.setExpandsOnDoubleClick(False)
         self.workspace_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.workspace_tree.customContextMenuRequested.connect(self._on_tree_context_menu)
@@ -523,6 +524,15 @@ class WorkspaceManager(QWidget):
             display_name = f"⚡ {workspace.name}"
 
         ws_item.setText(0, display_name)
+        # Workspaces are the headings of this tree: slightly larger than the
+        # resources they hold, relative to whatever font the theme gives it
+        font = self.workspace_tree.font()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() + 2)
+        elif font.pixelSize() > 0:
+            font.setPixelSize(font.pixelSize() + 3)
+        font.setWeight(font.Weight.DemiBold)
+        ws_item.setFont(0, font)
         ws_item.setData(0, Qt.ItemDataRole.UserRole, {
             "type": "workspace",
             "id": workspace.id,
@@ -573,21 +583,40 @@ class WorkspaceManager(QWidget):
         if er_diagrams:
             d_cat = self._create_category_item(
                 ws_item, "ER Diagrams", "diagram.png", len(er_diagrams))
-            for diagram in er_diagrams:
-                d_item = QTreeWidgetItem(d_cat)
-                d_icon = get_icon("diagram.png", size=16)
-                if d_icon:
-                    d_item.setIcon(0, d_icon)
-                label = diagram.name
-                if diagram.database_name:
-                    label = f"{label}  ({diagram.database_name})"
-                d_item.setText(0, label)
-                d_item.setToolTip(0, diagram.description or diagram.name)
-                d_item.setData(0, Qt.ItemDataRole.UserRole, {
-                    "type": "er_diagram",
-                    "id": diagram.id,
-                    "resource_obj": diagram
-                })
+            # A diagram is only identified by its name together with where it
+            # comes from: two bases (test / production) can each hold a
+            # diagram of the same name. With a single source the origin is
+            # written after the name; with several, diagrams are grouped
+            # under their source, as in the diagram manager.
+            conn_names = {c.id: c.name
+                          for c in self.config_db.get_all_database_connections()}
+            sources = self.diagram_sources(er_diagrams, conn_names)
+            grouped = len(sources) > 1
+            d_icon = get_icon("diagram.png", size=16)
+            src_icon = get_icon("database.png", size=16)
+            for source, diagrams in sources.items():
+                parent = d_cat
+                if grouped:
+                    parent = QTreeWidgetItem(d_cat)
+                    if src_icon:
+                        parent.setIcon(0, src_icon)
+                    parent.setText(0, f"{source} ({len(diagrams)})")
+                    parent.setData(0, Qt.ItemDataRole.UserRole,
+                                   {"type": "er_diagram_source"})
+                    parent.setExpanded(True)
+                for diagram in diagrams:
+                    d_item = QTreeWidgetItem(parent)
+                    if d_icon:
+                        d_item.setIcon(0, d_icon)
+                    label = diagram.name if grouped else f"{diagram.name}  ({source})"
+                    d_item.setText(0, label)
+                    d_item.setToolTip(
+                        0, f"{diagram.description or diagram.name}\n{source}")
+                    d_item.setData(0, Qt.ItemDataRole.UserRole, {
+                        "type": "er_diagram",
+                        "id": diagram.id,
+                        "resource_obj": diagram
+                    })
 
         # RootFolders
         ws_file_roots = self.config_db.get_workspace_file_roots_with_context(workspace_id)
@@ -636,6 +665,19 @@ class WorkspaceManager(QWidget):
                     "ws_ftp_root": ws_ftp
                 })
                 TreePopulator.add_dummy_child(ftp_item)
+
+    @staticmethod
+    def diagram_sources(diagrams, conn_names) -> dict:
+        """Diagrams by origin, "connection / database", both sorted by name.
+        The connection is part of it: a test and a production server usually
+        hold a database of the same name."""
+        sources = {}
+        for d in diagrams:
+            conn = conn_names.get(d.connection_id, "?")
+            source = f"{conn} / {d.database_name}" if d.database_name else conn
+            sources.setdefault(source, []).append(d)
+        return {k: sorted(v, key=lambda d: d.name.lower())
+                for k, v in sorted(sources.items(), key=lambda kv: kv[0].lower())}
 
     def _create_category_item(self, parent: QTreeWidgetItem, name: str, icon_name: str, count: int) -> QTreeWidgetItem:
         """Create a category grouping item under a workspace."""
@@ -1516,7 +1558,8 @@ class WorkspaceManager(QWidget):
                 # Remove an empty server group node (multi-db grouping), then the
                 # empty category node above it.
                 parent_data = direct_parent.data(0, Qt.ItemDataRole.UserRole) or {}
-                if parent_data.get("type") == "server_group" and direct_parent.childCount() == 0:
+                if (parent_data.get("type") in ("server_group", "er_diagram_source")
+                        and direct_parent.childCount() == 0):
                     grandparent = direct_parent.parent()
                     if grandparent:
                         grandparent.removeChild(direct_parent)
@@ -1705,6 +1748,7 @@ class WorkspaceManager(QWidget):
 
         if ws_item:
             # Collapse, clear children, and reload
+            was_expanded = ws_item.isExpanded()
             ws_item.setExpanded(False)
             # Remove all children using Qt's takeChildren()
             ws_item.takeChildren()
@@ -1714,6 +1758,9 @@ class WorkspaceManager(QWidget):
                 # Select and expand the workspace
                 self.workspace_tree.setCurrentItem(ws_item)
                 ws_item.setExpanded(True)  # This triggers _on_item_expanded
+            elif was_expanded:
+                # A background refresh must not fold what the user had open
+                ws_item.setExpanded(True)
 
     # ==================== Import/Export ====================
 

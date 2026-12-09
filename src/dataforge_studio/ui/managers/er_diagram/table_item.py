@@ -200,6 +200,7 @@ class ERTableItem(QGraphicsRectItem):
     MIN_HEIGHT = 80
     MIN_WIDTH = 140
     RESIZE_MARGIN = 10
+    EDGE_MARGIN = 6  # grip strip outside the top and left edges
 
     def __init__(self, table_name: str, columns: List[Dict], pk_columns: List[str],
                  fk_columns: List[str], schema_name: str = "", is_dark: bool = True):
@@ -256,9 +257,10 @@ class ERTableItem(QGraphicsRectItem):
         self._read_only = False
 
         # Resize state
-        self._resize_mode = None  # None | 'v' | 'h' | 'both'
+        self._resize_mode = None  # None, or the edges dragged: 'l', 'rb', 't'...
         self._resize_start_pos = None
         self._resize_start_size = None
+        self._resize_start_origin = None
 
     def apply_theme(self):
         """Restyle after a theme change, without rebuilding the scene."""
@@ -300,15 +302,15 @@ class ERTableItem(QGraphicsRectItem):
             self.signals.position_changed.emit(self.table_name, self.pos().x(), self.pos().y())
 
     def boundingRect(self):
-        """Include a small margin for resize grip areas (bottom + right)."""
-        m = self.RESIZE_MARGIN
-        return QRectF(0, 0, self.width + m, self.height + m)
+        """Include a small margin for the resize grip strips around the table."""
+        m, e = self.RESIZE_MARGIN, self.EDGE_MARGIN
+        return QRectF(-e, -e, self.width + e + m, self.height + e + m)
 
     def shape(self):
         """Shape covers the widget area + resize grip strips so clicks hit the item."""
         from PySide6.QtGui import QPainterPath
         path = QPainterPath()
-        path.addRect(QRectF(0, 0, self.width + self.RESIZE_MARGIN, self.height + self.RESIZE_MARGIN))
+        path.addRect(self.boundingRect())
         return path
 
     def paint(self, painter, option, widget=None):
@@ -337,26 +339,23 @@ class ERTableItem(QGraphicsRectItem):
         painter.drawPolygon(handle)
 
     def hoverMoveEvent(self, event):
-        """Change cursor near resize edges (bottom, right, corner)."""
-        mode = self._resize_mode_at(event.pos())
-        if mode == 'both':
-            self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
-        elif mode == 'v':
-            self.setCursor(QCursor(Qt.CursorShape.SizeVerCursor))
-        elif mode == 'h':
-            self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+        """Change cursor near the resize edges and corners."""
+        shape = self._resize_cursor(self._resize_mode_at(event.pos()))
+        if shape is not None:
+            self.setCursor(QCursor(shape))
         else:
             self.unsetCursor()
         super().hoverMoveEvent(event)
 
     def mousePressEvent(self, event):
-        """Start resize if clicking on the bottom, right, or corner grip area."""
+        """Start resize if clicking on an edge or corner grip area."""
         if event.button() == Qt.MouseButton.LeftButton:
             mode = self._resize_mode_at(event.pos())
             if mode:
                 self._resize_mode = mode
                 self._resize_start_pos = event.scenePos()
                 self._resize_start_size = (self.width, self.height)
+                self._resize_start_origin = (self.pos().x(), self.pos().y())
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -366,26 +365,62 @@ class ERTableItem(QGraphicsRectItem):
         if self._resize_mode:
             dx = event.scenePos().x() - self._resize_start_pos.x()
             dy = event.scenePos().y() - self._resize_start_pos.y()
-            w0, h0 = self._resize_start_size
-            new_w, new_h = w0, h0
-            if self._resize_mode in ('h', 'both'):
-                new_w = max(self.MIN_WIDTH, w0 + dx)
-            if self._resize_mode in ('v', 'both'):
-                new_h = max(self.MIN_HEIGHT, h0 + dy)
-            self.prepareGeometryChange()
-            self.width = new_w
-            self.height = new_h
-            # Update the inner widget + proxy so the visible frame follows
-            self._table_widget.setMinimumSize(0, 0)  # release previous fixed constraints
-            self._table_widget.setMaximumSize(16777215, 16777215)
-            self._table_widget.setFixedSize(int(new_w), int(new_h))
-            self._table_widget._target_width = int(new_w)
-            self._proxy.resize(int(new_w), int(new_h))
-            self.setRect(0, 0, new_w, new_h)
-            self.signals.position_changed.emit(self.table_name, self.pos().x(), self.pos().y())
+            self.resize_from(self._resize_mode, dx, dy)
             event.accept()
             return
         super().mouseMoveEvent(event)
+
+    def resize_from(self, mode: str, dx: float, dy: float):
+        """Apply a resize drag of (dx, dy) since the press, on the edges in `mode`."""
+        w0, h0 = self._resize_start_size
+        x0, y0 = self._resize_start_origin
+        new_x, new_y, new_w, new_h = self._resized(
+            mode, x0, y0, w0, h0, dx, dy, self.MIN_WIDTH, self.MIN_HEIGHT)
+        self.prepareGeometryChange()
+        self.width = new_w
+        self.height = new_h
+        # Update the inner widget + proxy so the visible frame follows
+        self._table_widget.setMinimumSize(0, 0)  # release previous fixed constraints
+        self._table_widget.setMaximumSize(16777215, 16777215)
+        self._table_widget.setFixedSize(int(new_w), int(new_h))
+        self._table_widget._target_width = int(new_w)
+        self._proxy.resize(int(new_w), int(new_h))
+        self.setRect(0, 0, new_w, new_h)
+        if (new_x, new_y) != (self.pos().x(), self.pos().y()):
+            self.setPos(new_x, new_y)  # itemChange() notifies the links
+        else:
+            self.signals.position_changed.emit(self.table_name, self.pos().x(), self.pos().y())
+
+    @staticmethod
+    def _resize_cursor(mode: Optional[str]):
+        """Cursor shape for a resize mode ('l', 'rb', 't'...), None when not resizing."""
+        if not mode:
+            return None
+        if mode in ('lt', 'rb'):
+            return Qt.CursorShape.SizeFDiagCursor
+        if mode in ('rt', 'lb'):
+            return Qt.CursorShape.SizeBDiagCursor
+        return (Qt.CursorShape.SizeHorCursor if mode in ('l', 'r')
+                else Qt.CursorShape.SizeVerCursor)
+
+    @staticmethod
+    def _resized(mode: str, x0, y0, w0, h0, dx, dy, min_w, min_h):
+        """New (x, y, w, h) after dragging the edges named in `mode` by
+        (dx, dy). The opposite edges stay where they are: dragging the left or
+        the top edge moves the origin, so the content — laid out from the top
+        left — follows that edge and the room opens on the other side."""
+        x, y, w, h = x0, y0, w0, h0
+        if 'r' in mode:
+            w = max(min_w, w0 + dx)
+        elif 'l' in mode:
+            w = max(min_w, w0 - dx)
+            x = x0 + w0 - w
+        if 'b' in mode:
+            h = max(min_h, h0 + dy)
+        elif 't' in mode:
+            h = max(min_h, h0 - dy)
+            y = y0 + h0 - h
+        return x, y, w, h
 
     def mouseReleaseEvent(self, event):
         """End resize + force full viewport repaint to clear paint artifacts."""
@@ -399,19 +434,16 @@ class ERTableItem(QGraphicsRectItem):
                 view.viewport().update()
 
     def _resize_mode_at(self, pos: QPointF) -> Optional[str]:
-        """Return 'both', 'v', 'h', or None based on grip zone under pos."""
+        """Edges under `pos`: 'l', 'r', 't', 'b', a corner ('lt', 'rb'...), or None."""
         if self._read_only:
             return None
-        m = self.RESIZE_MARGIN
-        near_right = (self.width - m) < pos.x() <= self.width + m
-        near_bottom = (self.height - m) < pos.y() <= self.height + m
-        if near_right and near_bottom:
-            return 'both'
-        if near_bottom and 0 <= pos.x() <= self.width + m:
-            return 'v'
-        if near_right and 0 <= pos.y() <= self.height + m:
-            return 'h'
-        return None
+        m, e = self.RESIZE_MARGIN, self.EDGE_MARGIN
+        x, y = pos.x(), pos.y()
+        if not (-e <= x <= self.width + m and -e <= y <= self.height + m):
+            return None
+        horiz = 'l' if x < 2 else 'r' if x > self.width - m else ''
+        vert = 't' if y < 2 else 'b' if y > self.height - m else ''
+        return (horiz + vert) or None
 
     def get_connection_point(self, side: str) -> QPointF:
         """Get connection point on a specific side of the table."""

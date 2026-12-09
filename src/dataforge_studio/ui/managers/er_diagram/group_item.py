@@ -22,6 +22,9 @@ class ERGroupItem(QGraphicsRectItem):
 
     TITLE_HEIGHT = 22
     RESIZE_MARGIN = 10
+    EDGE_MARGIN = 6  # grip strip outside the top and left edges
+    MIN_WIDTH = 100
+    MIN_HEIGHT = 60
     BORDER_RADIUS = 6
 
     # Pastel color presets (hex, alpha applied at paint time)
@@ -53,30 +56,36 @@ class ERGroupItem(QGraphicsRectItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
         self.setAcceptHoverEvents(True)
 
-        self._resize_mode = None  # None | 'v' | 'h' | 'both'
+        self._resize_mode = None  # None, or the edges dragged: 'l', 'rb', 't'...
         self._resize_start_pos = None
         self._resize_start_size = None
+        self._resize_start_origin = None
         self._drag_start_pos = None  # used to translate inner tables when moving
         self._captured_tables = []  # tables "inside" the group at drag start
 
     # ------------------------------------------------------------------
     def boundingRect(self):
-        m = self.RESIZE_MARGIN
-        return QRectF(0, 0, self.width + m, self.height + m)
+        m, e = self.RESIZE_MARGIN, self.EDGE_MARGIN
+        return QRectF(-e, -e, self.width + e + m, self.height + e + m)
 
     def shape(self):
         """Hit-test only the title bar and the resize strips. The body area stays
         paint-visible but transparent to clicks — FK lines/tables underneath can
         therefore be selected/dragged even when the group overlaps them."""
         from PySide6.QtGui import QPainterPath
-        m = self.RESIZE_MARGIN
+        m, e = self.RESIZE_MARGIN, self.EDGE_MARGIN
         path = QPainterPath()
+        path.setFillRule(Qt.FillRule.WindingFill)
         # Title bar (drag handle)
         path.addRect(QRectF(0, 0, self.width, self.TITLE_HEIGHT))
         # Right-edge resize strip (full height + corner overhang)
-        path.addRect(QRectF(self.width - m, 0, m * 2, self.height + m))
+        path.addRect(QRectF(self.width - m, -e, m * 2, self.height + e + m))
         # Bottom-edge resize strip (full width + corner overhang)
-        path.addRect(QRectF(0, self.height - m, self.width + m, m * 2))
+        path.addRect(QRectF(-e, self.height - m, self.width + e + m, m * 2))
+        # Left-edge and top-edge strips: mostly outside the frame, so the
+        # title bar keeps moving the group
+        path.addRect(QRectF(-e, -e, e + self.INNER_GRIP, self.height + e + m))
+        path.addRect(QRectF(-e, -e, self.width + e + m, e + self.INNER_GRIP))
         return path
 
     def paint(self, painter: QPainter, option, widget=None):
@@ -120,27 +129,23 @@ class ERGroupItem(QGraphicsRectItem):
             painter.drawRoundedRect(rect, self.BORDER_RADIUS, self.BORDER_RADIUS)
 
     # ------------------------------------------------------------------
+    INNER_GRIP = 3  # how far the top / left grips reach inside the frame
+
     def _resize_mode_at(self, pos: QPointF) -> Optional[str]:
-        m = self.RESIZE_MARGIN
-        near_right = (self.width - m) < pos.x() <= self.width + m
-        near_bottom = (self.height - m) < pos.y() <= self.height + m
-        if near_right and near_bottom:
-            return 'both'
-        if near_bottom and 0 <= pos.x() <= self.width + m:
-            return 'v'
-        if near_right and 0 <= pos.y() <= self.height + m:
-            return 'h'
-        return None
+        """Edges under `pos`: 'l', 'r', 't', 'b', a corner ('lt', 'rb'...), or None."""
+        m, e, g = self.RESIZE_MARGIN, self.EDGE_MARGIN, self.INNER_GRIP
+        x, y = pos.x(), pos.y()
+        if not (-e <= x <= self.width + m and -e <= y <= self.height + m):
+            return None
+        horiz = 'l' if x < g else 'r' if x > self.width - m else ''
+        vert = 't' if y < g else 'b' if y > self.height - m else ''
+        return (horiz + vert) or None
 
     def hoverMoveEvent(self, event):
-        mode = self._resize_mode_at(event.pos())
-        if mode == 'both':
-            self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
-        elif mode == 'v':
-            self.setCursor(QCursor(Qt.CursorShape.SizeVerCursor))
-        elif mode == 'h':
-            self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
-        elif pos_in_title := (event.pos().y() < self.TITLE_HEIGHT):
+        shape = self._resize_cursor(self._resize_mode_at(event.pos()))
+        if shape is not None:
+            self.setCursor(QCursor(shape))
+        elif event.pos().y() < self.TITLE_HEIGHT:
             self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
         else:
             self.unsetCursor()
@@ -150,9 +155,8 @@ class ERGroupItem(QGraphicsRectItem):
         if event.button() == Qt.MouseButton.LeftButton:
             mode = self._resize_mode_at(event.pos())
             if mode:
-                self._resize_mode = mode
                 self._resize_start_pos = event.scenePos()
-                self._resize_start_size = (self.width, self.height)
+                self.begin_resize(mode)
                 event.accept()
                 return
             # Capture tables inside the group for co-movement
@@ -164,22 +168,75 @@ class ERGroupItem(QGraphicsRectItem):
         if self._resize_mode:
             dx = event.scenePos().x() - self._resize_start_pos.x()
             dy = event.scenePos().y() - self._resize_start_pos.y()
-            w0, h0 = self._resize_start_size
-            new_w, new_h = w0, h0
-            if self._resize_mode in ('h', 'both'):
-                new_w = max(100, w0 + dx)
-            if self._resize_mode in ('v', 'both'):
-                new_h = max(60, h0 + dy)
-            self.prepareGeometryChange()
-            self.width = new_w
-            self.height = new_h
-            self.setRect(0, 0, new_w, new_h)
-            self.signals.geometry_changed.emit(
-                self.group_id, self.pos().x(), self.pos().y(), new_w, new_h
-            )
+            self.resize_from(self._resize_mode, dx, dy)
             event.accept()
             return
         super().mouseMoveEvent(event)
+
+    def begin_resize(self, mode: str):
+        """Start a resize on the edges in `mode`.
+
+        The tables the group frames are anchored to its top-left corner:
+        dragging the left or the top edge carries them along, and the room
+        opens on the right or at the bottom. The right and bottom edges leave
+        them where they are.
+        """
+        self._resize_mode = mode
+        self._resize_start_size = (self.width, self.height)
+        self._resize_start_origin = (self.pos().x(), self.pos().y())
+        self._captured_tables = []  # not a move: itemChange() must not shift them
+        self._resize_tables = ([(tbl, QPointF(pos)) for tbl, pos in self._tables_inside()]
+                               if ('l' in mode or 't' in mode) else [])
+
+    def resize_from(self, mode: str, dx: float, dy: float):
+        """Apply a resize drag of (dx, dy) since the press, on the edges in `mode`."""
+        w0, h0 = self._resize_start_size
+        x0, y0 = self._resize_start_origin
+        new_x, new_y, new_w, new_h = self._resized(
+            mode, x0, y0, w0, h0, dx, dy, self.MIN_WIDTH, self.MIN_HEIGHT)
+        self.prepareGeometryChange()
+        self.width = new_w
+        self.height = new_h
+        self.setRect(0, 0, new_w, new_h)
+        if (new_x, new_y) != (self.pos().x(), self.pos().y()):
+            self.setPos(new_x, new_y)  # itemChange() emits geometry_changed
+        else:
+            self.signals.geometry_changed.emit(
+                self.group_id, self.pos().x(), self.pos().y(), new_w, new_h)
+        shift = QPointF(new_x - x0, new_y - y0)
+        for tbl, start in getattr(self, '_resize_tables', ()):
+            tbl.setPos(start + shift)
+
+    @staticmethod
+    def _resize_cursor(mode: Optional[str]):
+        """Cursor shape for a resize mode ('l', 'rb', 't'...), None when not resizing."""
+        if not mode:
+            return None
+        if mode in ('lt', 'rb'):
+            return Qt.CursorShape.SizeFDiagCursor
+        if mode in ('rt', 'lb'):
+            return Qt.CursorShape.SizeBDiagCursor
+        return (Qt.CursorShape.SizeHorCursor if mode in ('l', 'r')
+                else Qt.CursorShape.SizeVerCursor)
+
+    @staticmethod
+    def _resized(mode: str, x0, y0, w0, h0, dx, dy, min_w, min_h):
+        """New (x, y, w, h) after dragging the edges named in `mode` by
+        (dx, dy). The opposite edges stay where they are: dragging the left or
+        the top edge moves the origin, so the content — laid out from the top
+        left — follows that edge and the room opens on the other side."""
+        x, y, w, h = x0, y0, w0, h0
+        if 'r' in mode:
+            w = max(min_w, w0 + dx)
+        elif 'l' in mode:
+            w = max(min_w, w0 - dx)
+            x = x0 + w0 - w
+        if 'b' in mode:
+            h = max(min_h, h0 + dy)
+        elif 't' in mode:
+            h = max(min_h, h0 - dy)
+            y = y0 + h0 - h
+        return x, y, w, h
 
     def mouseReleaseEvent(self, event):
         if self._resize_mode:

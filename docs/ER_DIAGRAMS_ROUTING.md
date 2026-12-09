@@ -292,6 +292,26 @@ replient du même côté sont **emboîtés**, celui dont le coude est le plus pr
 > d'arrivée. Trois L partant du même bord vers des tables situées au-dessus
 > donnaient deux croisements évitables.
 
+**Extensions (cas `fact_Ritm`).** Trois compléments, après un groupe déplacé en
+haut à gauche de sa table de faits :
+
+- *Le coude se lit sur le tracé réel quand il est connu* — lien dévié par R8 (un
+  L devenu Z, un U) ou tracé à la main — et non plus seulement d'après la table
+  d'en face. Un Z et un L partant du même bord sont ainsi emboîtés entre eux.
+- *Les ancrages réservés (R12) participent à l'ordre.* Un ancrage libre se place
+  du côté d'un ancrage réservé où son tracé n'a pas à le croiser, au lieu d'être
+  réparti au prorata des longueurs. Repli sur le prorata si un tronçon du bord
+  devient trop serré (pas < 8 px).
+- *Seconde recherche quand le meilleur tracé croise un lien* : R8 ne connaît que
+  les tables ; la recherche est relancée avec un candidat de chaque côté des
+  liens situés entre les deux extrémités (à 12 px), pour passer sous un lien
+  plutôt qu'à travers.
+
+Et pour R8 : un tracé coincé entre des tables au dégagement minimal est légal
+mais se lit mal. La forme suivante de la hiérarchie est préférée lorsqu'elle
+garde une distance confortable (25 px) de toutes les tables — jamais un U, qui
+est par nature un détour.
+
 ## 5nonies. R12 — Un bord compte tous ses ancrages
 
 La répartition d'un bord réserve la place de **tous** les ancrages qu'il porte,
@@ -334,6 +354,9 @@ des côtés qu'aucune règle automatique ne choisirait.
 > appliquée d'un bloc (`apply_fk_midpoints`).
 
 ---
+
+L'accroche se pose sur le bord adjacent **juste après le coin franchi** (12 px),
+et non au milieu de ce bord : elle suit le coin au lieu de sauter.
 
 **L ramené devant sa table.** Le mouvement inverse vaut aussi pour un simple L :
 si l'on glisse son segment libre devant la table de départ (dans l'étendue de
@@ -448,6 +471,14 @@ Face à face, ils reçoivent la même coordonnée imposée (R2) et se **superpos
 exactement** ; en diagonale, leurs L se **croisent** au lieu de s'emboîter
 (l'ordre des deux bords est le même, il devrait être inversé sur l'un).
 Reproduit par le banc d'audit, non corrigé : le regroupement est actif par défaut.
+
+**Traité en partie (cas `fact_Ritm → dim_TimeSlot`, vue dégroupée).** Les FK
+d'une même paire tracées en L sont à égalité sur le critère de R11 (même table
+d'en face) et étaient départagées par leur nom *sur les deux bords*, ce qui les
+faisait se croiser. Elles sont maintenant rangées : l'ordre sur le bord
+d'arrivée reste celui des noms, et l'ordre sur le bord de départ s'en déduit —
+celle qui arrive au plus près tourne au plus près. Restent ouverts : les
+tracés déviés par R8 et le cas historique des paires de 5 FK et plus.
 
 ### 7.4 — Séparation des pistes (ouvert)
 

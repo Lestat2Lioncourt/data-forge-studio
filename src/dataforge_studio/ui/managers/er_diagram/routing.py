@@ -249,8 +249,14 @@ def u_path(fr: Rect, tr: Rect, side: str, a: float, b: float, o: float) -> Path:
 # Candidate generation, one generator per form
 # ----------------------------------------------------------------------
 
+# Distance kept from another link when a path is aimed past it (R5)
+LINK_CLEARANCE = 12
+
+
 class _Ctx:
-    def __init__(self, fr, tr, others, prefer, taken, pad):
+    def __init__(self, fr, tr, others, prefer, taken, pad, other_paths=(), wide=False):
+        # `wide`: second-chance search — more candidates are kept per form
+        self.k = 3 if wide else 1
         self.fr, self.tr = fr, tr
         self.prefer = prefer
         self.taken = taken
@@ -262,6 +268,16 @@ class _Ctx:
         # Straight, L and Z never leave the box around the two tables
         self.near = self.within(self.box)
         self.near_x, self.near_y = self.critical(self.near)
+        # The other links cut the ranges as well: a candidate on each side of
+        # every segment standing in the way, clear of it
+        for op in other_paths:
+            for (px, py), (qx, qy) in zip(op, op[1:]):
+                if abs(px - qx) < 0.5:
+                    self.near_x.update((px - LINK_CLEARANCE, px + LINK_CLEARANCE))
+                    self.near_y.update((py, qy))
+                else:
+                    self.near_y.update((py - LINK_CLEARANCE, py + LINK_CLEARANCE))
+                    self.near_x.update((px, qx))
 
     def within(self, box: Rect) -> List[Rect]:
         """Foreign tables (already grown by the clearance) reaching into `box`."""
@@ -373,10 +389,10 @@ def _gen_z(c: _Ctx, only):
             continue
         pa, pb = c.pref('f', fs), c.pref('t', ts)
         mid = (lo + hi) / 2
-        a_list = c.anchors('f', fs, c.near_x, c.near_y, limit=6)
-        b_list = c.anchors('t', ts, c.near_x, c.near_y, limit=6)
+        a_list = c.anchors('f', fs, c.near_x, c.near_y, limit=6 * c.k)
+        b_list = c.anchors('t', ts, c.near_x, c.near_y, limit=6 * c.k)
         crit = c.near_x if is_lateral(fs) else c.near_y
-        for m in cells(lo, hi, mid, crit, margin=0, limit=8):
+        for m in cells(lo, hi, mid, crit, margin=0, limit=8 * c.k):
             for a in a_list:
                 for b in b_list:
                     path = z_path(fr, tr, fs, ts, a, b, m)
@@ -459,27 +475,42 @@ def find_route(fr: Rect, tr: Rect, others: Iterable[Rect],
     Returns (score, form, from_side, to_side, path); the score is the rank of
     the form in `forms` plus the number of conflicts, 0 being a perfect path.
     """
-    ctx = _Ctx(fr, tr, others, prefer, taken, pad)
     other_paths = list(other_paths)
     boxes = [_bbox(op) for op in other_paths]
-    best = None
-    for rank, form in enumerate(forms):
-        if best is not None and best[0] <= rank:
-            break  # no later form can score better
-        if explored is not None:
-            explored.add(form)
-        cands = sorted(_GENERATORS[form](ctx, only),
-                       key=lambda t: (t[0], _length(t[1])))[:10]
-        form_best = None
-        for dev, path, fs, ts in cands:
-            key = (conflicts(path, other_paths, boxes), dev)
-            if form_best is None or key < form_best[0]:
-                form_best = (key, path, fs, ts)
-                if key[0] == 0:
-                    break
-        if form_best is None:
-            continue
-        score = rank + form_best[0][0]
-        if best is None or score < best[0]:
-            best = (score, form, form_best[2], form_best[3], form_best[1])
+
+    def search(ctx, keep):
+        best = None
+        for rank, form in enumerate(forms):
+            if best is not None and best[0] <= rank:
+                break  # no later form can score better
+            if explored is not None:
+                explored.add(form)
+            cands = sorted(_GENERATORS[form](ctx, only),
+                           key=lambda t: (t[0], _length(t[1])))[:keep]
+            form_best = None
+            for dev, path, fs, ts in cands:
+                key = (conflicts(path, other_paths, boxes), dev)
+                if form_best is None or key < form_best[0]:
+                    form_best = (key, path, fs, ts)
+                    if key[0] == 0:
+                        break
+            if form_best is None:
+                continue
+            score = rank + form_best[0][0]
+            if best is None or score < best[0]:
+                best = (score, form, form_best[2], form_best[3], form_best[1])
+        return best
+
+    best = search(_Ctx(fr, tr, others, prefer, taken, pad), 10)
+    if best is not None and best[0] > forms.index(best[1]):
+        # The best path crosses other links. The first search only knows the
+        # tables; look again with a candidate on each side of the links
+        # standing between the two ends — passing under a link instead of
+        # through it is often all it takes.
+        box = _Ctx(fr, tr, others, prefer, taken, pad).box
+        close = [op for op, b in zip(other_paths, boxes)
+                 if b[0] <= box[2] and b[2] >= box[0] and b[1] <= box[3] and b[3] >= box[1]]
+        again = search(_Ctx(fr, tr, others, prefer, taken, pad, close, wide=True), 80)
+        if again is not None and again[0] < best[0]:
+            best = again
     return best

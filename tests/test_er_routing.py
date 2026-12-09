@@ -256,7 +256,7 @@ class TestDragPastTheCorner:
         ln._on_segment_dragged(0, QPointF(-1680, -270))
         assert ln._from_side == 'top'
         p = path(ln)
-        assert p[0] == (-1289.0, -218.0)          # middle of the top edge
+        assert p[0] == (-1357.0, -218.0)          # just round the corner it passed
         assert [pt[1] for pt in p[1:3]] == [-270.0, -270.0]
         assert p[-1] == (-1998.0, -109.0)
         assert tables_crossed(incident, ln) == []
@@ -629,3 +629,187 @@ class TestUndo:
         ERDiagramManager.apply_undo(d, e)
         assert d.get_table_names() == ['fact', 'dim']
         assert [g.id for g in d.groups] == ['g1']
+
+
+class TestWorkspaceDiagramSources:
+    """In a workspace a diagram is shown with where it comes from."""
+
+    def test_same_name_on_test_and_production_is_told_apart(self):
+        from dataforge_studio.database.models import ERDiagram
+        from dataforge_studio.ui.managers.workspace_manager import WorkspaceManager
+        ds = [ERDiagram(name='Ventes', connection_id='p', database_name='DWH'),
+              ERDiagram(name='Ventes', connection_id='t', database_name='DWH'),
+              ERDiagram(name='Achats', connection_id='p', database_name='DWH'),
+              ERDiagram(name='Divers', connection_id='t', database_name='')]
+        src = WorkspaceManager.diagram_sources(ds, {'p': 'PROD', 't': 'TEST'})
+        assert {k: [d.name for d in v] for k, v in src.items()} == {
+            'PROD / DWH': ['Achats', 'Ventes'], 'TEST': ['Divers'],
+            'TEST / DWH': ['Ventes']}
+
+
+class TestResizeFromAnyEdge:
+    """Tables and groups resize from the four edges; the opposite edge stays put."""
+
+    @staticmethod
+    def start(item):
+        item._resize_start_size = (item.width, item.height)
+        item._resize_start_origin = (item.pos().x(), item.pos().y())
+
+    def test_left_edge_of_a_table_moves_its_origin_and_keeps_the_right_edge(self, qapp):
+        sc = build({'A': (100, 100, 200, 150), 'B': (500, 100, 160, 80)}, [('A', 'B')])
+        a = sc._table_items['A']
+        self.start(a)
+        a.resize_from('l', -40, 0)
+        assert (a.pos().x(), a.pos().y(), a.width, a.height) == (60, 100, 240, 150)
+        assert a.pos().x() + a.width == 300
+        # the link still leaves from the (unchanged) right edge
+        assert path(line(sc, 'A', 'B'))[0][0] == 300
+
+    def test_top_left_corner_and_minimum_size(self, qapp):
+        sc = build({'A': (100, 100, 200, 150)}, [])
+        a = sc._table_items['A']
+        self.start(a)
+        a.resize_from('lt', 500, 500)           # far past the opposite corner
+        assert (a.width, a.height) == (a.MIN_WIDTH, a.MIN_HEIGHT)
+        assert (a.pos().x() + a.width, a.pos().y() + a.height) == (300, 250)
+
+    def test_right_and_bottom_edges_behave_as_before(self, qapp):
+        sc = build({'A': (100, 100, 200, 150)}, [])
+        a = sc._table_items['A']
+        self.start(a)
+        a.resize_from('rb', 30, 20)
+        assert (a.pos().x(), a.pos().y(), a.width, a.height) == (100, 100, 230, 170)
+
+    def test_group_resized_by_top_left_carries_its_tables(self, qapp):
+        sc = build({'A': (120, 140, 160, 80), 'Out': (600, 600, 160, 80)}, [])
+        g = sc.add_group('g', 'G', 100, 100, 300, 200)
+        a, out = sc._table_items['A'], sc._table_items['Out']
+        g.begin_resize('lt')
+        g.resize_from('lt', -50, -30)
+        g.resize_from('lt', -60, -40)           # the drag goes on: no drift
+        assert (g.pos().x(), g.pos().y(), g.width, g.height) == (40, 60, 360, 240)
+        # the table keeps its offset from the top-left corner (20, 40) ...
+        assert (a.pos().x() - g.pos().x(), a.pos().y() - g.pos().y()) == (20, 40)
+        # ... the right and bottom edges did not move, a table outside neither
+        assert (g.pos().x() + g.width, g.pos().y() + g.height) == (400, 300)
+        assert (out.pos().x(), out.pos().y()) == (600, 600)
+
+    def test_group_resized_by_right_or_bottom_leaves_its_tables(self, qapp):
+        sc = build({'A': (120, 140, 160, 80)}, [])
+        g = sc.add_group('g', 'G', 100, 100, 300, 200)
+        g.begin_resize('rb')
+        g.resize_from('rb', 80, 50)
+        assert (g.pos().x(), g.pos().y(), g.width, g.height) == (100, 100, 380, 250)
+        assert (sc._table_items['A'].pos().x(), sc._table_items['A'].pos().y()) == (120, 140)
+
+    def test_grip_zones(self, qapp):
+        sc = build({'A': (0, 0, 200, 150)}, [])
+        a = sc._table_items['A']
+        assert a._resize_mode_at(QPointF(-3, 70)) == 'l'
+        assert a._resize_mode_at(QPointF(100, -3)) == 't'
+        assert a._resize_mode_at(QPointF(-3, -3)) == 'lt'
+        assert a._resize_mode_at(QPointF(205, 155)) == 'rb'
+        assert a._resize_mode_at(QPointF(205, -3)) == 'rt'
+        assert a._resize_mode_at(QPointF(100, 70)) is None
+        assert a._resize_mode_at(QPointF(-30, 70)) is None
+
+
+class TestBundleAroundAHandRoutedLink:
+    """fact_Ritm regression: a group moved up-left of the fact table. Its four
+    links leave the same edge as a hand-routed link and must nest under it."""
+
+    TABLES = {
+        'fact_Ritm': (536, 270, 242, 298),
+        'dim_Priority': (-206, 161, 183, 80), 'dim_Category_Ritm': (-200, 60, 160, 80),
+        'dim_SubCategory_Ritm': (6, 111, 176, 80), 'dim_Category_Item': (12, -7, 185, 80),
+        'dim_Configuration_Item': (339, 121, 210, 80), 'dim_Contact_Type': (339, 27, 179, 80),
+        'dim_Site': (534, 28, 188, 80), 'dim_User_Type': (573, 119, 162, 80),
+        'dim_User': (763, 88, 187, 80),
+    }
+
+    @pytest.fixture
+    def ritm(self, qapp):
+        sc = build(self.TABLES, [('fact_Ritm', n) for n in self.TABLES if n != 'fact_Ritm'])
+        hand_route(sc, line(sc, 'fact_Ritm', 'dim_Contact_Type'),
+                   [(536, 363), (295, 363), (295, 67), (339, 67)])
+        sc._compute_line_offsets()
+        return sc
+
+    def test_no_crossing_and_no_table_crossed(self, ritm):
+        assert crossing_pairs(ritm) == 0
+        assert not [ln for ln in ritm._relationship_lines if tables_crossed(ritm, ln)]
+
+    def test_links_are_nested_under_the_hand_routed_one(self, ritm):
+        anchor = lambda n: path(line(ritm, 'fact_Ritm', n))[0][1]
+        bend = lambda n: path(line(ritm, 'fact_Ritm', n))[1][0]
+        group = ['dim_Category_Item', 'dim_Category_Ritm',
+                 'dim_SubCategory_Ritm', 'dim_Priority']
+        # all four leave below the hand-routed anchor, which they would cross otherwise
+        assert all(anchor(n) > 363 for n in group)
+        # the nearest bend is the highest anchor
+        by_anchor = sorted(group, key=anchor)
+        assert by_anchor == sorted(group, key=bend, reverse=True)
+
+    def test_no_squeeze_between_unrelated_tables(self, ritm):
+        # dim_Category_Item used to take the other L, through the 41 px gap
+        # between dim_Site and dim_User and 3 px above dim_Contact_Type
+        ln = line(ritm, 'fact_Ritm', 'dim_Category_Item')
+        assert ln._from_side == 'left'
+
+
+class TestFkBadge:
+    """Circle = grouped FKs, square = one composite FK, both = a mix."""
+
+    @staticmethod
+    def scene(group):
+        sc = ERDiagramScene()
+        sc.set_group_fks(group)
+        for n, x in (('fact', 0), ('cal', 400), ('user', 800), ('mix', 1200)):
+            sc.add_table(n, [{'name': 'id', 'type': 'int'}], ['id'], [], pos_x=x, pos_y=0)
+        fk = ForeignKeyInfo
+        sc.add_relationships([
+            fk('FK_open', 'fact', 'opened', 'cal', 'day'),       # 2 simple FKs
+            fk('FK_close', 'fact', 'closed', 'cal', 'day'),
+            fk('FK_user', 'fact', 'contract', 'user', 'contract'),  # 1 composite FK
+            fk('FK_user', 'fact', 'sid', 'user', 'sid'),
+            fk('FK_m1', 'fact', 'a', 'mix', 'a'),                 # composite + simple
+            fk('FK_m1', 'fact', 'b', 'mix', 'b'),
+            fk('FK_m2', 'fact', 'c', 'mix', 'a'),
+        ])
+        return sc
+
+    def test_grouped(self, qapp):
+        sc = self.scene(True)
+        assert line(sc, 'fact', 'cal').badge() == (2, True, False)    # circle 2
+        assert line(sc, 'fact', 'user').badge() == (2, False, True)   # square 2
+        assert line(sc, 'fact', 'mix').badge() == (2, True, True)     # circle in square
+
+    def test_ungrouped_keeps_the_composite_whole(self, qapp):
+        sc = self.scene(False)
+        to = lambda n: [ln for ln in sc._relationship_lines if ln.to_table.table_name == n]
+        assert len(to('cal')) == 2 and len(to('user')) == 1 and len(to('mix')) == 2
+        assert to('user')[0].badge() == (2, False, True)
+
+
+class TestUngroupedFksOfOnePair:
+    """Group FKs off: the separate FKs between two tables must not cross."""
+
+    @pytest.mark.parametrize("pos", [(330, 420), (-330, 420), (330, -260), (-330, -260)])
+    def test_l_bundle_does_not_cross(self, qapp, pos):
+        sc = ERDiagramScene()
+        sc.set_group_fks(False)
+        sc.add_table('fact', [{'name': 'id', 'type': 'int'}], ['id'], [],
+                     pos_x=0, pos_y=0, width=200, height=300)
+        sc.add_table('dim', [{'name': 'id', 'type': 'int'}], ['id'], [],
+                     pos_x=pos[0], pos_y=pos[1], width=160, height=80)
+        sc.add_table('other', [{'name': 'id', 'type': 'int'}], ['id'], [],
+                     pos_x=pos[0], pos_y=120, width=160, height=80)
+        sc.add_relationships([
+            ForeignKeyInfo('FK_open', 'fact', 'opened', 'dim', 'id'),
+            ForeignKeyInfo('FK_close', 'fact', 'closed', 'dim', 'id'),
+            ForeignKeyInfo('FK_reopen', 'fact', 'reopened', 'dim', 'id'),
+            ForeignKeyInfo('FK_other', 'fact', 'o', 'other', 'id'),
+        ])
+        assert len(sc._relationship_lines) == 4
+        assert crossing_pairs(sc) == 0
+        assert_orthogonal(sc)

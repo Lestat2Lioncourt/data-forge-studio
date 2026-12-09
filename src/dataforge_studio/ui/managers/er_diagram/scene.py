@@ -134,14 +134,22 @@ class ERDiagramScene(QGraphicsScene):
             # Group by (from_table, to_table) — merge ALL FKs between same pair
             pair_groups: OrderedDict = OrderedDict()
             pair_names: dict = {}  # (from, to) -> list of fk_names
+            # (from, to) -> {constraint: [column pairs]}: a composite FK is
+            # one constraint over several columns, and is drawn differently
+            pair_fks: dict = {}
             for fk in foreign_keys:
                 key = (fk.from_table, fk.to_table)
                 if key not in pair_groups:
                     pair_groups[key] = []
                     pair_names[key] = []
+                    pair_fks[key] = OrderedDict()
                 pair = (fk.from_column, fk.to_column)
                 if pair not in pair_groups[key]:
                     pair_groups[key].append(pair)
+                constraint = pair_fks[key].setdefault(
+                    fk.fk_name or f"{fk.from_table}.{fk.from_column}", [])
+                if pair not in constraint:
+                    constraint.append(pair)
                 if fk.fk_name and fk.fk_name not in pair_names[key]:
                     pair_names[key].append(fk.fk_name)
 
@@ -159,6 +167,7 @@ class ERDiagramScene(QGraphicsScene):
                         fk_name=display_name,
                         is_dark=self.is_dark,
                         column_pairs=pairs,
+                        fk_sizes=[len(c) for c in pair_fks[(from_tbl, to_tbl)].values()],
                     )
                     self.addItem(line)
                     self._relationship_lines.append(line)
@@ -184,7 +193,8 @@ class ERDiagramScene(QGraphicsScene):
                         to_column=pairs[0][1],
                         fk_name=fk_name,
                         is_dark=self.is_dark,
-                        column_pairs=pairs
+                        column_pairs=pairs,
+                        fk_sizes=[len(pairs)],
                     )
                     self.addItem(line)
                     self._relationship_lines.append(line)
@@ -695,29 +705,42 @@ class ERDiagramScene(QGraphicsScene):
                 edge_entries[(id(ln.to_table), ts)].append((ln, False))
 
         # Places reserved on an edge by anchors this pass does not lay out
-        fixed = defaultdict(list)  # (table_id, side) -> [coord]
+        # (table_id, side) -> [(coord, (line, is_from))]
+        fixed = defaultdict(list)
         for ln in auto_lines:
             if parallel[id(ln)] and id(ln) in pin_coord:
                 fs, ts = line_sides[id(ln)]
                 if master_is_from[id(ln)]:
-                    fixed[(id(ln.to_table), ts)].append(pin_coord[id(ln)])
+                    fixed[(id(ln.to_table), ts)].append((pin_coord[id(ln)], (ln, False)))
                 else:
-                    fixed[(id(ln.from_table), fs)].append(pin_coord[id(ln)])
+                    fixed[(id(ln.from_table), fs)].append((pin_coord[id(ln)], (ln, True)))
         for ln in self._relationship_lines:
             if not ln._user_modified or len(ln._vertices) < 2:
                 continue
-            for tbl, v in ((ln.from_table, ln._vertices[0]),
-                           (ln.to_table, ln._vertices[-1])):
+            for tbl, v, is_from in ((ln.from_table, ln._vertices[0], True),
+                                    (ln.to_table, ln._vertices[-1], False)):
                 pt = (v.x(), v.y())
                 side = rt.side_at(self._rect(tbl), pt)
                 if side is not None:
-                    fixed[(id(tbl), side)].append(rt.coord_of(side, pt))
+                    fixed[(id(tbl), side)].append((rt.coord_of(side, pt), (ln, is_from)))
+
+        # Several separate FKs between the same two tables (ungrouped view)
+        # follow the same route: rank them, so that both ends agree on who is
+        # inside and who is outside of the bundle.
+        siblings = defaultdict(list)
+        for ln in auto_lines:
+            siblings[(id(ln.from_table), id(ln.to_table), line_sides[id(ln)])].append(ln)
+        sib_rank = {}
+        for group in siblings.values():
+            if len(group) > 1:
+                for i, ln in enumerate(sorted(group, key=lambda l: l.fk_name or '')):
+                    sib_rank[id(ln)] = i
 
         for (tid, side), entries in edge_entries.items():
             table = id_to_table.get(tid)
             if table is not None:
                 self._layout_edge(table, side, entries, pin_coord, line_sides,
-                                  fixed.get((tid, side), ()))
+                                  fixed.get((tid, side), ()), forced, sib_rank)
 
         self._place_slaves(auto_lines, line_sides, parallel, master_is_from)
 
@@ -727,8 +750,12 @@ class ERDiagramScene(QGraphicsScene):
         p = table.scenePos()
         return (p.x(), p.y(), p.x() + table.width, p.y() + table.height)
 
+    # Below this spacing an edge piece is too crowded for the order-based
+    # allocation around reserved anchors: the proportional one is used.
+    MIN_ANCHOR_STEP = 8
+
     def _layout_edge(self, table, side, entries, pin_coord, line_sides=None,
-                     fixed=()):
+                     fixed=(), forced=None, sib_rank=None):
         """R2 + R4 + R5 + R11 — place all the anchors carried by one edge.
 
         Constrained anchors (straight links, R2) go to their imposed coordinate
@@ -741,6 +768,12 @@ class ERDiagramScene(QGraphicsScene):
         the L's bending the same way are nested, the one with the nearest bend
         outermost, so they never cross each other nor the links going straight
         ahead, which keep the middle of the edge.
+
+        The bend is read on the path itself when it is known — a link rerouted
+        around a table (`forced`: an L turned into a Z, a U...) or drawn by
+        hand — and deduced from the far table otherwise. The anchors reserved
+        by `fixed` take part in that order: a free anchor goes on the side of
+        a reserved one where its path does not have to cross it.
         """
         from math import atan2
         from PySide6.QtCore import QPointF as _QPointF
@@ -764,8 +797,29 @@ class ERDiagramScene(QGraphicsScene):
             return atan2(ot.scenePos().y() + ot.height / 2 - cy,
                          ot.scenePos().x() + ot.width / 2 - cx)
 
+        forced = forced or {}
+        sib_rank = sib_rank or {}
+
+        def bend_key(entry):
+            """Order key read on the actual path, None for a straight one."""
+            ln, is_from = entry
+            vs = ln._vertices if is_from else ln._vertices[::-1]
+            if len(vs) < 3:
+                return None
+            p1, p2 = vs[1], vs[2]
+            along = (p2.y() - p1.y()) if lateral else (p2.x() - p1.x())
+            if abs(along) < 1:
+                return None
+            reach = abs((p1.x() if lateral else p1.y()) - edge_at)
+            name = ln.fk_name or ''
+            return (0, reach, name) if along < 0 else (2, -reach, name)
+
         def order_key(entry):
             ln, is_from = entry
+            if (id(ln) in forced or ln._user_modified) and not ln.is_self_reference:
+                key = bend_key(entry)
+                if key is not None:
+                    return key
             ot = other_end(entry)
             ocx = ot.scenePos().x() + ot.width / 2
             ocy = ot.scenePos().y() + ot.height / 2
@@ -778,7 +832,14 @@ class ERDiagramScene(QGraphicsScene):
             # edge: towards its start when the far side is 'bottom' / 'right'
             # (the far table lies before us), towards its end otherwise.
             if far_side is not None and (far_side in ('left', 'right')) != lateral:
-                reach = abs((ocx if lateral else ocy) - edge_at)
+                far_c = ocx if lateral else ocy
+                reach = abs(far_c - edge_at)
+                if is_from and id(ln) in sib_rank:
+                    # FKs of one pair tie on `reach`. On the far edge they
+                    # are laid out by name; the real bend of each one stands
+                    # at its far anchor, so their order here follows from it
+                    # — the sibling entering nearest must bend nearest.
+                    reach += (1 if far_c > edge_at else -1) * sib_rank[id(ln)] * 0.01
                 if far_side in ('bottom', 'right'):
                     return (0, reach, name)
                 return (2, -reach, name)
@@ -827,16 +888,29 @@ class ERDiagramScene(QGraphicsScene):
                 continue
             # R12 — reserved places cut the sub-segment further; its anchors
             # are shared between the pieces in proportion to their length.
-            cuts = sorted(c for c in fixed if s_start + 1 < c < s_end - 1)
+            cut_items = sorted(((c, order_key(e)) for c, e in fixed
+                                if s_start + 1 < c < s_end - 1), key=lambda t: t[0])
+            cuts = [c for c, _ in cut_items]
             bounds = [s_start] + cuts + [s_end]
             pieces = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
-            total = (s_end - s_start) or 1.0
-            shares = [m * (b - a) / total for a, b in pieces]
-            alloc = [int(s) for s in shares]
-            by_remainder = sorted(range(len(pieces)),
-                                  key=lambda i: shares[i] - alloc[i], reverse=True)
-            for i in by_remainder[:m - sum(alloc)]:
-                alloc[i] += 1
+            # Each anchor goes after the reserved anchors that come before it
+            # in the order of the edge, so its path does not cross theirs...
+            alloc, idx = [0] * len(pieces), 0
+            for e in s_entries:
+                k = order_key(e)
+                idx = max(idx, sum(1 for _, ck in cut_items if ck < k))
+                alloc[idx] += 1
+            if any(n and (b - a) / (n + 1) < self.MIN_ANCHOR_STEP
+                   for (a, b), n in zip(pieces, alloc)):
+                # ... unless a piece gets too crowded: then they are shared
+                # between the pieces in proportion to their length.
+                total = (s_end - s_start) or 1.0
+                shares = [m * (b - a) / total for a, b in pieces]
+                alloc = [int(s) for s in shares]
+                by_remainder = sorted(range(len(pieces)),
+                                      key=lambda i: shares[i] - alloc[i], reverse=True)
+                for i in by_remainder[:m - sum(alloc)]:
+                    alloc[i] += 1
             k = 0
             for (a, b), n in zip(pieces, alloc):
                 step = (b - a) / (n + 1)
@@ -1022,6 +1096,20 @@ class ERDiagramScene(QGraphicsScene):
                             break
                     if best is not None and best[0] == 0:
                         break
+                if best is None or allowed.index(best[1]) + 1 >= len(allowed):
+                    return best
+                # A path squeezed between tables at the bare clearance is
+                # legal but reads badly. One form further down the hierarchy
+                # is worth taking when it keeps a comfortable distance (GAP)
+                # from every table it passes.
+                roomy = rt.find_route(fr, tr, others, prefer, {}, other_paths,
+                                      allowed, only=only, pad=rt.GAP,
+                                      explored=explored)
+                if (roomy is not None and roomy[1] != best[1]
+                        and roomy[1] != rt.FORM_U  # a U is a detour, never an upgrade
+                        and roomy[0] <= best[0] + 1
+                        and rt.hits_any(best[4], [rt.grow(r, rt.GAP) for r in others])):
+                    return roomy
                 return best
 
             # The answer only depends on the two tables, the default path and

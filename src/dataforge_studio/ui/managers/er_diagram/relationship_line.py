@@ -132,7 +132,7 @@ class ERRelationshipLine(QGraphicsPathItem):
     def __init__(self, from_table: ERTableItem, from_column: str,
                  to_table: ERTableItem, to_column: str,
                  fk_name: str = "", is_dark: bool = True,
-                 column_pairs: list = None):
+                 column_pairs: list = None, fk_sizes: list = None):
         super().__init__()
         self.from_table = from_table
         self.to_table = to_table
@@ -141,6 +141,9 @@ class ERRelationshipLine(QGraphicsPathItem):
         self.fk_name = fk_name
         self.is_dark = is_dark
         self.column_pairs = column_pairs or [(from_column, to_column)]
+        # Number of columns of each FK constraint carried by this line. One
+        # entry > 1 is a composite FK; several entries are grouped FKs.
+        self.fk_sizes = list(fk_sizes) if fk_sizes else [1] * len(self.column_pairs)
 
         self._vertices: List[QPointF] = []  # Full path: [from_pt, wp..., to_pt]
         self._drag_points: list = []
@@ -740,6 +743,9 @@ class ERRelationshipLine(QGraphicsPathItem):
     # Distance past a table edge at which a dragged end segment lets go of
     # that edge (and, coming back, at which it grabs it again).
     SIDE_SWITCH_SLACK = 5
+    # Where the anchor lands on the adjacent edge: just round the corner it
+    # was dragged past, so it follows the corner instead of jumping away.
+    SIDE_SWITCH_CORNER = 12
 
     def _switch_end_side(self, seg_index: int, pos: QPointF, is_from: bool) -> int:
         """Let a drag carry an end of the link onto an adjacent edge.
@@ -749,7 +755,7 @@ class ERRelationshipLine(QGraphicsPathItem):
         its own table (e.g. leave by the top to pass above a neighbour).
 
         - Dragging the END segment past the corner moves the anchor onto the
-          adjacent edge, in the middle of it, and inserts the segment that
+          adjacent edge, just round that corner, and inserts the segment that
           joins it: left/right <-> top/bottom.
         - Dragging the segment next to it in front of the table (i.e. inside
           the table's span) puts the anchor on the edge that segment leaves
@@ -784,18 +790,24 @@ class ERRelationshipLine(QGraphicsPathItem):
         # --- leaving the edge: the dragged segment is the end segment
         if seg_index == end_seg:
             if horiz:
+                # the anchor was on the left or the right edge: it stays next
+                # to that edge on the new one
+                c = min(self.SIDE_SWITCH_CORNER, (x1 - x0) / 2)
+                ax = min(max(anchor.x(), x0 + c), x1 - c)
                 if pos.y() < y0 - slack:
-                    side, new_anchor = 'top', QPointF((x0 + x1) / 2, y0)
+                    side, new_anchor = 'top', QPointF(ax, y0)
                 elif pos.y() > y1 + slack:
-                    side, new_anchor = 'bottom', QPointF((x0 + x1) / 2, y1)
+                    side, new_anchor = 'bottom', QPointF(ax, y1)
                 else:
                     return seg_index
                 joint = QPointF(new_anchor.x(), anchor.y())
             else:
+                c = min(self.SIDE_SWITCH_CORNER, (y1 - y0) / 2)
+                ay = min(max(anchor.y(), y0 + c), y1 - c)
                 if pos.x() < x0 - slack:
-                    side, new_anchor = 'left', QPointF(x0, (y0 + y1) / 2)
+                    side, new_anchor = 'left', QPointF(x0, ay)
                 elif pos.x() > x1 + slack:
-                    side, new_anchor = 'right', QPointF(x1, (y0 + y1) / 2)
+                    side, new_anchor = 'right', QPointF(x1, ay)
                 else:
                     return seg_index
                 joint = QPointF(anchor.x(), new_anchor.y())
@@ -1102,20 +1114,45 @@ class ERRelationshipLine(QGraphicsPathItem):
 
             # Badge with count when multiple FKs are grouped on this line
             if n_pairs >= 2 and hasattr(self, '_mid_seg_center'):
-                self._draw_count_badge(painter, self._mid_seg_center, n_pairs, color, palette)
+                count, circle, square = self.badge()
+                self._draw_count_badge(painter, self._mid_seg_center, count, color,
+                                       palette, circle=circle, square=square)
+
+    def badge(self):
+        """(count, circle, square) of the badge drawn on a multi-column line.
+
+        - circle: several FK constraints grouped on this line — their number.
+          This is what "Group FKs" merges and splits.
+        - square: one composite FK — the number of its columns. It is a single
+          constraint: ungrouping leaves it as it is.
+        - circle in a square: grouped FKs, at least one of them composite —
+          the number of constraints.
+        """
+        n_fk = len(self.fk_sizes)
+        composite = any(n > 1 for n in self.fk_sizes)
+        if n_fk > 1:
+            return n_fk, True, composite
+        return len(self.column_pairs), False, True
 
     def _draw_count_badge(self, painter: QPainter, center: QPointF, count: int,
-                          color: QColor, palette: dict):
-        """Draw a small circular badge with the FK count on the middle of the line."""
+                          color: QColor, palette: dict, circle: bool = True,
+                          square: bool = False):
+        """Draw the count badge on the middle of the line — see badge()."""
         from PySide6.QtGui import QFont as _QFont
         badge_bg = QColor(palette["popup_bg"].split(',')[0].replace('rgba(', '').strip()
                          if 'rgba' in palette["popup_bg"] else palette["popup_bg"])
         # Use a subtle fill: blend the popup bg with line color
         badge_bg = QColor(palette["scene_bg"])
         r = 8
+        from PySide6.QtCore import QRectF as _QRectF2
         painter.setBrush(badge_bg)
         painter.setPen(QPen(color, 1.2))
-        painter.drawEllipse(center, r, r)
+        if square:
+            side = r + 2.5 if circle else r   # room for the circle inside
+            painter.drawRoundedRect(
+                _QRectF2(center.x() - side, center.y() - side, 2 * side, 2 * side), 2, 2)
+        if circle:
+            painter.drawEllipse(center, r, r)
         # Text
         painter.setPen(QPen(color, 1))
         font = _QFont("Segoe UI", 7)
