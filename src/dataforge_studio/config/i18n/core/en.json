@@ -658,6 +658,12 @@
     "remind_later": "Remind Later",
 
     "er_remove_table": "Remove from diagram",
+
+    "er_add_referenced_tables": "Add referenced tables (FK)",
+
+    "er_no_referenced_tables": "Every table referenced by {table} is already in the diagram.",
+
+    "er_referenced_tables_added": "{count} table(s) referenced by {table} added (not saved).",
     "er_delete_segment": "Delete this segment",
     "er_split_segment": "Divide this segment",
     "er_diagram_saved": "Diagram saved",
@@ -667,12 +673,19 @@
     "er_rename_group": "Rename group",
     "er_change_color": "Change color",
     "er_delete_group": "Delete group",
+    "er_delete_group_with_tables": "Delete the group and its {count} table(s)",
+    "er_delete_group_alone": "The group only",
+    "er_delete_group_question": "Delete the group '{name}'?\n\nIt holds {count} table(s). They can stay in the diagram or be removed with it (nothing is deleted from the database).",
+    "er_undo": "Undo last action",
+    "er_undone": "Last action undone.",
+    "er_nothing_to_undo": "Nothing to undo.",
     "er_group_name_prompt": "Group title:",
     "er_group_default_name": "New group",
     "er_no_diagram_selected": "No diagram selected.",
     "er_reset_layout_confirm": "Reset all manual FK routing on this diagram?\nTables and groups stay in place; lines are re-laid-out automatically.\nThe result is NOT saved — use Save Diagram to keep it, or reload to discard.",
     "er_layout_reset_done": "Layout reset (not saved — click Save Diagram to keep).",
     "er_reset_link": "Reset this link",
+    "er_link_manual_hint": "Hand-routed — right-click to reset it",
     "er_switch_to_edit_title": "Edit diagram",
     "er_switch_to_edit_confirm": "Switch to the ER Diagrams view to edit \"{name}\"?\n\nYou will leave the current view.",
     "er_edit_diagram": "Edit diagram",

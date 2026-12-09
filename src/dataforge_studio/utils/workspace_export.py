@@ -16,6 +16,9 @@ from ..database.models.saved_query import SavedQuery
 from ..database.models.script import Script
 from ..database.models.job import Job
 from ..database.models.file_root import FileRoot
+from ..database.models.er_diagram import (
+    ERDiagram, ERDiagramTable, ERDiagramFKMidpoint, ERDiagramGroup
+)
 
 import logging
 logger = logging.getLogger(__name__)
@@ -67,7 +70,8 @@ def export_workspace_to_json(
     include_rootfolders: bool = True,
     include_queries: bool = True,
     include_scripts: bool = True,
-    include_jobs: bool = True
+    include_jobs: bool = True,
+    include_diagrams: bool = True
 ) -> Dict[str, Any]:
     """
     Export a complete workspace with all related resources.
@@ -80,6 +84,8 @@ def export_workspace_to_json(
         include_queries: Include saved queries
         include_scripts: Include scripts
         include_jobs: Include jobs
+        include_diagrams: Include ER diagrams (layout included; the connection
+            is referenced by name + type and resolved again on import)
 
     Returns:
         Dictionary ready for JSON serialization
@@ -103,7 +109,8 @@ def export_workspace_to_json(
         "rootfolders": [],
         "queries": [],
         "scripts": [],
-        "jobs": []
+        "jobs": [],
+        "diagrams": []
     }
 
     # Export databases with workspace context
@@ -146,6 +153,13 @@ def export_workspace_to_json(
         for job in jobs:
             job_data = _serialize_job(job)
             export_data["jobs"].append(job_data)
+
+    # Export ER diagrams (the workspace listing carries identity only, the
+    # layout is reloaded per diagram)
+    if include_diagrams:
+        for stub in config_db.get_workspace_er_diagrams(workspace_id):
+            diagram = config_db.get_er_diagram(stub.id) or stub
+            export_data["diagrams"].append(_serialize_diagram(diagram, config_db))
 
     return export_data
 
@@ -220,6 +234,52 @@ def _serialize_job(job: Job) -> Dict[str, Any]:
     }
 
 
+def _serialize_diagram(diagram: ERDiagram, config_db) -> Dict[str, Any]:
+    """Serialize an ER diagram with its full layout.
+
+    The local connection id is meaningless on another machine, so the
+    connection is referenced by name and type — the same key
+    _import_or_match_connection uses — and resolved again at import time.
+    """
+    conn = config_db.get_database_connection(diagram.connection_id)
+    return {
+        "name": diagram.name,
+        "description": diagram.description,
+        "database_name": diagram.database_name or "",
+        "connection": {
+            "name": conn.name if conn else "",
+            "db_type": conn.db_type if conn else ""
+        },
+        "zoom_level": diagram.zoom_level,
+        "show_column_types": diagram.show_column_types,
+        "group_fks": diagram.group_fks,
+        "tables": [
+            {
+                "table_name": t.table_name,
+                "schema_name": t.schema_name or "",
+                "pos_x": t.pos_x, "pos_y": t.pos_y,
+                "width": t.width, "height": t.height
+            }
+            for t in diagram.tables
+        ],
+        "fk_midpoints": [
+            {
+                "from_table": m.from_table, "from_column": m.from_column,
+                "to_table": m.to_table, "to_column": m.to_column,
+                "mid_x": m.mid_x, "mid_y": m.mid_y, "seq": m.seq
+            }
+            for m in diagram.fk_midpoints
+        ],
+        "groups": [
+            {
+                "name": g.name, "x": g.x, "y": g.y,
+                "width": g.width, "height": g.height, "color": g.color
+            }
+            for g in diagram.groups
+        ]
+    }
+
+
 def _mask_credentials(connection_string: str, db_type: str) -> str:
     """
     Mask passwords in connection strings for security.
@@ -278,7 +338,8 @@ def get_export_summary(export_data: Dict[str, Any]) -> str:
             "rootfolders": len(export_data.get("rootfolders", [])),
             "queries": len(export_data.get("queries", [])),
             "scripts": len(export_data.get("scripts", [])),
-            "jobs": len(export_data.get("jobs", []))
+            "jobs": len(export_data.get("jobs", [])),
+            "diagrams": len(export_data.get("diagrams", []))
         }
 
         parts = [f"Workspace: {ws_name}"]
@@ -410,7 +471,8 @@ def import_workspace_from_json(
             "rootfolders": {"created": 0, "existing": 0},
             "queries": {"created": 0, "existing": 0},
             "scripts": {"created": 0, "existing": 0},
-            "jobs": {"created": 0, "existing": 0}
+            "jobs": {"created": 0, "existing": 0},
+            "diagrams": {"created": 0, "existing": 0}
         },
         "errors": []
     }
@@ -452,10 +514,16 @@ def import_workspace_from_json(
 
     results["workspace_id"] = workspace_id
 
+    # Connections created/matched in this run, keyed like the diagrams
+    # reference them, so a diagram finds its connection even when the
+    # receiver named it differently from the global lookup's point of view.
+    imported_connections: Dict[tuple, DatabaseConnection] = {}
+
     # Import databases and attach to workspace
     for db_data in import_data.get("databases", []):
         try:
             conn, is_new = _import_or_match_connection(db_data, config_db)
+            imported_connections[_connection_key(conn.name, conn.db_type)] = conn
             context = db_data.get("workspace_context", {})
             database_name = context.get("database_name", "")
 
@@ -531,7 +599,118 @@ def import_workspace_from_json(
         except Exception as e:
             results["errors"].append(f"Job {j_data.get('name', '?')}: {str(e)}")
 
+    # Import ER diagrams and attach to workspace
+    for d_data in import_data.get("diagrams", []):
+        try:
+            diagram, is_new = _import_diagram(d_data, config_db, imported_connections)
+            config_db.add_er_diagram_to_workspace(workspace_id, diagram.id)
+            if is_new:
+                results["resources"]["diagrams"]["created"] += 1
+            else:
+                results["resources"]["diagrams"]["existing"] += 1
+        except Exception as e:
+            results["errors"].append(f"Diagram {d_data.get('name', '?')}: {str(e)}")
+
     return results
+
+
+def _connection_key(name: str, db_type: str) -> tuple:
+    """Case-insensitive (name, type) key used to match connections across machines."""
+    return ((name or "").lower(), (db_type or "").lower())
+
+
+def _resolve_diagram_connection(conn_ref: Dict[str, Any], config_db,
+                                imported_connections: Dict[tuple, DatabaseConnection]
+                                ) -> DatabaseConnection:
+    """Find the receiver's connection for an exported diagram.
+
+    Looks first among the connections handled by this import, then among
+    every configured connection. Raises ValueError when nothing matches: a
+    diagram cannot exist without a connection, so it is skipped (reported)
+    rather than created orphaned.
+    """
+    name = conn_ref.get("name", "")
+    db_type = conn_ref.get("db_type", "")
+    key = _connection_key(name, db_type)
+    if not name:
+        raise ValueError("no connection recorded in the export")
+    conn = imported_connections.get(key)
+    if conn is None:
+        for existing in config_db.get_all_database_connections():
+            if _connection_key(existing.name, existing.db_type) == key:
+                conn = existing
+                break
+    if conn is None:
+        raise ValueError(f"connection '{name}' ({db_type}) not found — "
+                         "create it first, then import again")
+    return conn
+
+
+def _import_diagram(d_data: Dict[str, Any], config_db,
+                    imported_connections: Dict[tuple, DatabaseConnection]) -> tuple:
+    """
+    Import an ER diagram with its layout (always creates new, renamed on conflict).
+
+    Returns:
+        Tuple of (ERDiagram, is_new)
+    """
+    conn = _resolve_diagram_connection(d_data.get("connection") or {}, config_db,
+                                       imported_connections)
+    database_name = d_data.get("database_name", "") or ""
+
+    # Rename on conflict within the same connection/database, like queries
+    name = d_data.get("name", "") or "Imported diagram"
+    existing = config_db.get_er_diagrams_by_connection(conn.id)
+    original_name = name
+    counter = 1
+    while any(d.name.lower() == name.lower()
+              and (d.database_name or "") == database_name for d in existing):
+        name = f"{original_name} (importé {counter})"
+        counter += 1
+
+    diagram = ERDiagram(
+        name=name,
+        connection_id=conn.id,
+        database_name=database_name,
+        description=d_data.get("description", "") or "",
+        zoom_level=float(d_data.get("zoom_level", 1.0) or 1.0),
+        show_column_types=bool(d_data.get("show_column_types", True)),
+        group_fks=bool(d_data.get("group_fks", True)),
+    )
+    diagram.tables = [
+        ERDiagramTable(
+            table_name=t.get("table_name", ""),
+            schema_name=t.get("schema_name", "") or "",
+            pos_x=float(t.get("pos_x", 0.0) or 0.0),
+            pos_y=float(t.get("pos_y", 0.0) or 0.0),
+            width=float(t.get("width", 0.0) or 0.0),
+            height=float(t.get("height", 0.0) or 0.0),
+        )
+        for t in d_data.get("tables", []) if t.get("table_name")
+    ]
+    diagram.fk_midpoints = [
+        ERDiagramFKMidpoint(
+            from_table=m.get("from_table", ""), from_column=m.get("from_column", ""),
+            to_table=m.get("to_table", ""), to_column=m.get("to_column", ""),
+            mid_x=float(m.get("mid_x", 0.0) or 0.0),
+            mid_y=float(m.get("mid_y", 0.0) or 0.0),
+            seq=int(m.get("seq", 0) or 0),
+        )
+        for m in d_data.get("fk_midpoints", [])
+    ]
+    diagram.groups = [
+        ERDiagramGroup(
+            name=g.get("name", "") or "",
+            x=float(g.get("x", 0.0) or 0.0), y=float(g.get("y", 0.0) or 0.0),
+            width=float(g.get("width", 300.0) or 300.0),
+            height=float(g.get("height", 200.0) or 200.0),
+            color=g.get("color", "#B3E5FC") or "#B3E5FC",
+            diagram_id=diagram.id,
+        )
+        for g in d_data.get("groups", [])
+    ]
+    config_db.save_er_diagram(diagram)
+    return (diagram, True)
 
 
 def _import_or_match_connection(db_data: Dict[str, Any], config_db) -> tuple:

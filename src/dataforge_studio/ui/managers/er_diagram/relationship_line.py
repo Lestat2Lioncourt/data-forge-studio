@@ -10,7 +10,7 @@ Path model: a list of vertices [from_pt, wp0, wp1, ..., to_pt].
 from typing import Optional, List
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsEllipseItem, QGraphicsItem, QGraphicsTextItem
 from PySide6.QtGui import QPainter, QColor, QPen, QPainterPath, QPolygonF, QBrush, QCursor, QFont
-from PySide6.QtCore import Qt, QPointF
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer
 
 from .table_item import ERTableItem
 
@@ -21,6 +21,16 @@ logger = logging.getLogger(__name__)
 
 MERGE_THRESHOLD = 5  # pixels — segments closer than this are considered collinear
 GAP = 25  # stub length (pixels out from table edge)
+# Self-referencing FK (table -> itself): the link is drawn as a U-shaped loop
+# hanging off one edge. SELF_LOOP_OUT is how far the loop sticks out of the
+# table, SELF_LOOP_SPAN the default distance between its two anchors.
+SELF_LOOP_OUT = 40
+SELF_LOOP_SPAN = 50
+SELF_LOOP_MARGIN = 12  # keep the anchors away from the table corners
+# The handles of a link stay up this long after the mouse left it, so a handle
+# that is not right under the line (e.g. shown over a table) can be reached.
+HANDLE_LINGER_MS = 600
+MANUAL_NODE_RADIUS = 3.5  # R13 — dot marking each hand-placed corner
 
 
 class _DragPoint(QGraphicsEllipseItem):
@@ -41,8 +51,17 @@ class _DragPoint(QGraphicsEllipseItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
+        self.setAcceptHoverEvents(True)
         self.setZValue(10)
         self.setVisible(False)
+
+    def hoverEnterEvent(self, event):
+        self._parent_line._keep_handles()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event):
+        self._parent_line._schedule_hide()
+        super().hoverLeaveEvent(event)
 
     def _freeze_tables(self):
         self._frozen_items = []
@@ -58,14 +77,25 @@ class _DragPoint(QGraphicsEllipseItem):
         self._frozen_items = []
 
     def mousePressEvent(self, event):
+        # Qt moves every selected movable item along with the one being
+        # dragged: a group (or table) still selected from a previous move
+        # would follow this handle. Grabbing a handle is a new gesture, so
+        # the previous selection is dropped.
+        if self.scene():
+            self.scene().clearSelection()
         self._freeze_tables()
         self._drag_start_pos = self.pos()
+        # While grabbed, this point must keep following the same segment even
+        # if the drag adds or removes a segment before it
+        self._parent_line._active_dp = self
         event.accept()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._unfreeze_tables()
+        self._parent_line._active_dp = None
         self._parent_line._on_drag_release()
+        self._parent_line._schedule_hide()
         if self.scene():
             for view in self.scene().views():
                 view.viewport().update()
@@ -73,6 +103,7 @@ class _DragPoint(QGraphicsEllipseItem):
 
     def ungrabMouse(self):
         self._unfreeze_tables()
+        self._parent_line._active_dp = None
         super().ungrabMouse()
 
     def itemChange(self, change, value):
@@ -121,6 +152,20 @@ class ERRelationshipLine(QGraphicsPathItem):
         self._read_only = False
         self._label: Optional[QGraphicsTextItem] = None
         self._show_label = False
+        # Self-loop only: table position at the last path build, so a
+        # hand-tuned loop can follow its table rigidly when it moves.
+        self._loop_table_pos: Optional[QPointF] = None
+        # Anchors relative to their table at the last path build, so a
+        # hand-edited line keeps its anchors where they are when a table moves.
+        self._from_rel: Optional[QPointF] = None
+        self._to_rel: Optional[QPointF] = None
+        # R8 — set by the scene when no path avoiding the tables exists
+        self._blocked = False
+        self._active_dp = None  # drag point currently grabbed, if any
+        self._hide_timer: Optional[QTimer] = None
+        # R13 — (clean, crossings) of this hand-edited path when the layout
+        # last settled; kept by the scene.
+        self._manual_base = None
 
         self.setZValue(0)
         self.setAcceptHoverEvents(True)
@@ -136,13 +181,47 @@ class ERRelationshipLine(QGraphicsPathItem):
     # Vertex model
     # =====================================================================
 
+    @property
+    def is_self_reference(self) -> bool:
+        """True when the FK points back to its own table (R7)."""
+        return self.from_table is self.to_table
+
+    def _self_loop_anchors(self, side: str):
+        """Default anchor pair of a self-loop on `side`: centred on the edge,
+        SELF_LOOP_SPAN apart, clamped away from the corners."""
+        pos = self.from_table.scenePos()
+        w, h = self.from_table.width, self.from_table.height
+        if side in ('left', 'right'):
+            x = pos.x() if side == 'left' else pos.x() + w
+            lo, hi = pos.y() + SELF_LOOP_MARGIN, pos.y() + h - SELF_LOOP_MARGIN
+            c = pos.y() + h / 2
+            half = min(SELF_LOOP_SPAN / 2, max(0.0, (hi - lo) / 2))
+            return QPointF(x, max(lo, c - half)), QPointF(x, min(hi, c + half))
+        y = pos.y() if side == 'top' else pos.y() + h
+        lo, hi = pos.x() + SELF_LOOP_MARGIN, pos.x() + w - SELF_LOOP_MARGIN
+        c = pos.x() + w / 2
+        half = min(SELF_LOOP_SPAN / 2, max(0.0, (hi - lo) / 2))
+        return QPointF(max(lo, c - half), y), QPointF(min(hi, c + half), y)
+
+    def _self_loop_vertices(self, fp: QPointF, tp: QPointF, side: str) -> List[QPointF]:
+        """U-shaped chain fp -> out -> out -> tp, SELF_LOOP_OUT away from the edge."""
+        dx, dy = self._exit_vector(side)
+        k = SELF_LOOP_OUT / GAP
+        out_f = QPointF(fp.x() + dx * k, fp.y() + dy * k)
+        out_t = QPointF(tp.x() + dx * k, tp.y() + dy * k)
+        return [fp, out_f, out_t, tp]
+
     def _auto_sides(self):
         """Auto-compute best connection sides.
 
+        - Self-reference: both ends on the same edge (loop), right by default;
+          the scene may override with a less crowded edge.
         - Tables well-aligned on Y (centers close): parallel horizontal
         - Tables well-aligned on X: parallel vertical
         - Otherwise (diagonal layout): perpendicular sides (L-path)
         """
+        if self.is_self_reference:
+            return ('right', 'right')
         fp = self.from_table.scenePos()
         tp = self.to_table.scenePos()
         fw, fh = self.from_table.width, self.from_table.height
@@ -176,6 +255,12 @@ class ERRelationshipLine(QGraphicsPathItem):
     def _init_vertices(self):
         """Generate initial vertices for auto-routing."""
         from_side, to_side = self._get_sides()
+        if self.is_self_reference:
+            # R7 — a straight segment between two points of the same table
+            # would run through it (invisible); draw a loop instead.
+            fp, tp = self._self_loop_anchors(from_side)
+            self._vertices = self._self_loop_vertices(fp, tp, from_side)
+            return
         fp = self.from_table.get_connection_point(from_side)
         tp = self.to_table.get_connection_point(to_side)
 
@@ -244,6 +329,13 @@ class ERRelationshipLine(QGraphicsPathItem):
         from_side, to_side = self._get_sides()
         fp = self._vertices[0]
         tp = self._vertices[-1]
+
+        if self.is_self_reference:
+            # Keep the anchors the scene distributed on the edge, rebuild the loop
+            if abs(fp.x() - tp.x()) < 1 and abs(fp.y() - tp.y()) < 1:
+                fp, tp = self._self_loop_anchors(from_side)
+            self._vertices = self._self_loop_vertices(fp, tp, from_side)
+            return
 
         f_horiz = from_side in ('left', 'right')
         t_horiz = to_side in ('left', 'right')
@@ -322,6 +414,19 @@ class ERRelationshipLine(QGraphicsPathItem):
         Rejection happens for waypoints saved under a different side
         assignment: replaying them would yield oblique segments.
         """
+        # Waypoints lying on a straight run (the stubs of the former Z paths,
+        # a segment split and never moved) carry no bend: they would break
+        # the alternation of axes below.
+        kept = [verts[0]]
+        for i in range(1, len(verts) - 1):
+            prev, cur, nxt = kept[-1], verts[i], verts[i + 1]
+            same_x = abs(prev.x() - cur.x()) < 1 and abs(cur.x() - nxt.x()) < 1
+            same_y = abs(prev.y() - cur.y()) < 1 and abs(cur.y() - nxt.y()) < 1
+            if not (same_x or same_y):
+                kept.append(cur)
+        kept.append(verts[-1])
+        verts = kept
+
         n_seg = len(verts) - 1
         if n_seg < 1:
             return None
@@ -381,8 +486,20 @@ class ERRelationshipLine(QGraphicsPathItem):
             fp = self.from_table.get_connection_point(from_side)
             tp = self.to_table.get_connection_point(to_side)
 
+        # The saved chain tells which edge each end leaves from: the waypoint
+        # next to a table stands straight in front of one of its edges. Trust
+        # it over the sides the auto-routing would pick today — a link the
+        # user moved onto another edge (e.g. a U going over a table) has
+        # sides no automatic rule would choose.
+        from_side, fp = self._end_from_waypoint(self.from_table, waypoints[0],
+                                                from_side, fp)
+        to_side, tp = self._end_from_waypoint(self.to_table, waypoints[-1],
+                                              to_side, tp)
+
         chain = self._orthogonalize([fp] + list(waypoints) + [tp],
                                     from_side, to_side)
+        if chain is not None and not self._same_path(chain, self._vertices):
+            self._from_side, self._to_side = from_side, to_side
         if chain is None:
             logger.debug(
                 "FK %s->%s: saved waypoints incompatible with sides %s->%s, "
@@ -397,6 +514,29 @@ class ERRelationshipLine(QGraphicsPathItem):
         self._vertices = chain
         self._user_modified = True
         self._rebuild_path()
+
+    @staticmethod
+    def _end_from_waypoint(table, wp: QPointF, side: str, anchor: QPointF):
+        """Edge and anchor an end segment reaching `wp` must start from.
+
+        `wp` stands in front of exactly one edge when it is within the
+        table's extent on one axis and outside it on the other. Anywhere else
+        (inside the table, or off a corner) nothing can be inferred and the
+        given side and anchor are kept.
+        """
+        p = table.scenePos()
+        x0, y0, x1, y1 = p.x(), p.y(), p.x() + table.width, p.y() + table.height
+        in_x = x0 <= wp.x() <= x1
+        in_y = y0 <= wp.y() <= y1
+        if in_x and not in_y:
+            if wp.y() < y0:
+                return 'top', QPointF(wp.x(), y0)
+            return 'bottom', QPointF(wp.x(), y1)
+        if in_y and not in_x:
+            if wp.x() < x0:
+                return 'left', QPointF(x0, wp.y())
+            return 'right', QPointF(x1, wp.y())
+        return side, anchor
 
     def get_waypoints(self) -> List[QPointF]:
         """Return intermediate waypoints (for save). Excludes from_pt/to_pt.
@@ -421,6 +561,10 @@ class ERRelationshipLine(QGraphicsPathItem):
         self.prepareGeometryChange()
         self.setPath(path)
         self._mid_seg_center = path.pointAtPercent(0.5)
+        if self.is_self_reference:
+            self._loop_table_pos = QPointF(self.from_table.scenePos())
+        self._from_rel = self._vertices[0] - self.from_table.scenePos()
+        self._to_rel = self._vertices[-1] - self.to_table.scenePos()
 
         if self._drag_points and not self._read_only:
             self._sync_drag_points()
@@ -441,24 +585,114 @@ class ERRelationshipLine(QGraphicsPathItem):
             a, b = self._vertices[i], self._vertices[i + 1]
             length = math.sqrt((b.x() - a.x()) ** 2 + (b.y() - a.y()) ** 2)
             if length >= 10:
-                centers.append((i, QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)))
+                centers.append((i, self._handle_center(a, b)))
+
+        # The point being dragged keeps its segment: a drag can add or remove
+        # a segment before it (see _switch_end_side), and handing the grabbed
+        # point over to another segment would hijack the drag.
+        active = self._active_dp if self._active_dp in self._drag_points else None
+        active_center = None
+        if active is not None:
+            active_center = next((c for c in centers if c[0] == active._seg_index), None)
+        rest = [c for c in centers if c is not active_center]
+        others = [dp for dp in self._drag_points if dp is not active]
 
         # Adjust pool size
-        while len(self._drag_points) < len(centers):
+        while len(others) < len(rest):
             dp = _DragPoint(self)
             dp.setVisible(False)
             self.scene().addItem(dp)
-            self._drag_points.append(dp)
-        while len(self._drag_points) > len(centers):
-            dp = self._drag_points.pop()
+            others.append(dp)
+        while len(others) > len(rest):
+            dp = others.pop()
             if dp.scene():
                 dp.scene().removeItem(dp)
+        self._drag_points = ([active] if active is not None else []) + others
 
         self._repositioning = True
-        for dp, (seg_idx, center) in zip(self._drag_points, centers):
+        for dp, (seg_idx, center) in zip(others, rest):
             dp._seg_index = seg_idx
             dp.setPos(center)
+        if active_center is not None:
+            active.setPos(active_center[1])
         self._repositioning = False
+
+    def _handle_center(self, a: QPointF, b: QPointF) -> QPointF:
+        """Where the handle of segment a-b goes: its middle, unless a table
+        covers it — then the middle of the longest stretch left uncovered, so
+        the handle is never drawn on (or hidden behind) a table when it can be
+        avoided. A segment covered from end to end keeps its middle."""
+        mid = QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)
+        tables = getattr(self.scene(), '_table_items', None)
+        if not tables:
+            return mid
+        pad = _DragPoint.SIZE / 2 + 2
+        horiz = abs(b.y() - a.y()) < abs(b.x() - a.x())
+        lo, hi = sorted((a.x(), b.x()) if horiz else (a.y(), b.y()))
+        c = a.y() if horiz else a.x()
+        covered = []
+        for t in tables.values():
+            p = t.scenePos()
+            x0, y0 = p.x() - pad, p.y() - pad
+            x1, y1 = p.x() + t.width + pad, p.y() + t.height + pad
+            c0, c1, s0, s1 = (y0, y1, x0, x1) if horiz else (x0, x1, y0, y1)
+            if c0 < c < c1 and s0 < hi and s1 > lo:
+                covered.append((s0, s1))
+        if not covered:
+            return mid
+        free, cursor = [], lo
+        for s0, s1 in sorted(covered):
+            if s0 > cursor:
+                free.append((cursor, s0))
+            cursor = max(cursor, s1)
+        if cursor < hi:
+            free.append((cursor, hi))
+        m = (lo + hi) / 2
+        if not free or any(f0 <= m <= f1 for f0, f1 in free):
+            return mid
+        f0, f1 = max(free, key=lambda f: f[1] - f[0])
+        at = (f0 + f1) / 2
+        return QPointF(at, c) if horiz else QPointF(c, at)
+
+    def _keep_handles(self):
+        if self._hide_timer is not None:
+            self._hide_timer.stop()
+
+    def _schedule_hide(self):
+        """Hide the handles shortly, unless the mouse comes back on the line
+        or on one of them in the meantime."""
+        if self._hide_timer is None:
+            self._hide_timer = QTimer()
+            self._hide_timer.setSingleShot(True)
+            self._hide_timer.timeout.connect(self._hide_handles_if_idle)
+        self._hide_timer.start(HANDLE_LINGER_MS)
+
+    def _hide_handles_if_idle(self):
+        if self._hovered or self._active_dp is not None:
+            return
+        if any(dp.scene() and dp.isUnderMouse() for dp in self._drag_points):
+            self._hide_timer.start(HANDLE_LINGER_MS)
+            return
+        for dp in self._drag_points:
+            dp.setVisible(False)
+
+    def boundingRect(self) -> QRectF:
+        # paint() draws past the path: end markers, count badge, corner dots
+        return super().boundingRect().adjusted(-10, -10, 10, 10)
+
+    def detach(self):
+        """Remove the helper items this line added to the scene (drag points,
+        label). Call before removing the line itself."""
+        if self._hide_timer is not None:
+            self._hide_timer.stop()
+        for dp in self._drag_points:
+            if dp.scene():
+                dp.scene().removeItem(dp)
+        self._drag_points = []
+        self._active_dp = None
+        if self._label is not None and self._label.scene():
+            self._label.scene().removeItem(self._label)
+        self._label = None
 
     # =====================================================================
     # Drag handling
@@ -473,6 +707,9 @@ class ERRelationshipLine(QGraphicsPathItem):
         if seg_index >= len(self._vertices) - 1:
             return
         self._user_modified = True
+        if not self.is_self_reference:
+            seg_index = self._switch_end_side(seg_index, new_center, is_from=True)
+            seg_index = self._switch_end_side(seg_index, new_center, is_from=False)
         a = self._vertices[seg_index]
         b = self._vertices[seg_index + 1]
         horiz = self._is_horizontal(seg_index)
@@ -499,6 +736,115 @@ class ERRelationshipLine(QGraphicsPathItem):
             self._vertices[seg_index + 1] = QPointF(new_x, b.y())
 
         self._rebuild_path()
+
+    # Distance past a table edge at which a dragged end segment lets go of
+    # that edge (and, coming back, at which it grabs it again).
+    SIDE_SWITCH_SLACK = 5
+
+    def _switch_end_side(self, seg_index: int, pos: QPointF, is_from: bool) -> int:
+        """Let a drag carry an end of the link onto an adjacent edge.
+
+        An end segment can only slide along its edge: dragged past the corner
+        it used to stop there, which made it impossible to route a link over
+        its own table (e.g. leave by the top to pass above a neighbour).
+
+        - Dragging the END segment past the corner moves the anchor onto the
+          adjacent edge, in the middle of it, and inserts the segment that
+          joins it: left/right <-> top/bottom.
+        - Dragging the segment next to it in front of the table (i.e. inside
+          the table's span) puts the anchor on the edge that segment leaves
+          by, when the rest of the path does lie on that side. This undoes the
+          switch above, and also turns an L dragged in front of its table
+          into a straight link.
+
+        Returns the index of the dragged segment, which shifts by one when a
+        vertex is inserted or removed before it.
+        """
+        verts = self._vertices
+        n_seg = len(verts) - 1
+        table = self.from_table if is_from else self.to_table
+        p = table.scenePos()
+        x0, y0, x1, y1 = p.x(), p.y(), p.x() + table.width, p.y() + table.height
+        slack = self.SIDE_SWITCH_SLACK
+
+        end_seg = 0 if is_from else n_seg - 1
+        anchor = verts[0] if is_from else verts[-1]
+        horiz = self._is_horizontal(seg_index)
+
+        def set_side(side):
+            if is_from:
+                self._from_side = side
+            else:
+                self._to_side = side
+
+        def shift(delta):
+            if self._active_dp is not None:
+                self._active_dp._seg_index += delta
+
+        # --- leaving the edge: the dragged segment is the end segment
+        if seg_index == end_seg:
+            if horiz:
+                if pos.y() < y0 - slack:
+                    side, new_anchor = 'top', QPointF((x0 + x1) / 2, y0)
+                elif pos.y() > y1 + slack:
+                    side, new_anchor = 'bottom', QPointF((x0 + x1) / 2, y1)
+                else:
+                    return seg_index
+                joint = QPointF(new_anchor.x(), anchor.y())
+            else:
+                if pos.x() < x0 - slack:
+                    side, new_anchor = 'left', QPointF(x0, (y0 + y1) / 2)
+                elif pos.x() > x1 + slack:
+                    side, new_anchor = 'right', QPointF(x1, (y0 + y1) / 2)
+                else:
+                    return seg_index
+                joint = QPointF(anchor.x(), new_anchor.y())
+            set_side(side)
+            if is_from:
+                verts[0:1] = [new_anchor, joint]
+                shift(1)
+                return seg_index + 1
+            verts[-1:] = [joint, new_anchor]
+            return seg_index
+
+        # --- coming back: the dragged segment is the one next to the end
+        # segment, and the end segment is the short joint created above
+        next_seg = 1 if is_from else n_seg - 2
+        if n_seg < 2 or seg_index != next_seg:
+            return seg_index
+        if n_seg == 2:
+            # An L: the dragged segment is also the end segment of the other
+            # table, and cannot leave that table's edge. Brought in front of
+            # this table, the L becomes a straight link.
+            other = self.to_table if is_from else self.from_table
+            if horiz:
+                pos = QPointF(pos.x(), self._clamp_to_table(other, 'y', pos.y()))
+            else:
+                pos = QPointF(self._clamp_to_table(other, 'x', pos.x()), pos.y())
+        if self._is_horizontal(end_seg) == horiz:
+            return seg_index
+        far = verts[2] if is_from else verts[-3]
+        if horiz:
+            if not (y0 + slack < pos.y() < y1 - slack):
+                return seg_index
+            if x0 <= far.x() <= x1:
+                return seg_index  # the path does not leave sideways
+            side = 'left' if far.x() < x0 else 'right'
+            new_anchor = QPointF(x0 if side == 'left' else x1, pos.y())
+        else:
+            if not (x0 + slack < pos.x() < x1 - slack):
+                return seg_index
+            if y0 <= far.y() <= y1:
+                return seg_index
+            side = 'top' if far.y() < y0 else 'bottom'
+            new_anchor = QPointF(pos.x(), y0 if side == 'top' else y1)
+        set_side(side)
+        if is_from:
+            verts[0:2] = [new_anchor]
+            shift(-1)
+            return seg_index - 1
+        verts[-2:] = [new_anchor]
+        return seg_index
 
     def _clamp_to_table(self, table, axis: str, value: float) -> float:
         """Clamp a coordinate to the table's bounding box."""
@@ -548,20 +894,37 @@ class ERRelationshipLine(QGraphicsPathItem):
           Then the scene will redistribute anchors via _compute_line_offsets.
         - If user has modified: preserve waypoints but realign adjacent ones for orthogonality.
         """
-        if len(self._vertices) < 2:
-            return
+        scene = self.scene()
+        if len(self._vertices) < 2 or scene is None:
+            return  # no scene: the line was removed, only the signal remains
 
         if not self._user_modified:
-            self._init_vertices()
-            self._rebuild_path()
-            # Trigger scene-wide redistribution (once per drag event, done synchronously)
-            if self.scene() and hasattr(self.scene(), '_compute_line_offsets'):
-                self.scene()._compute_line_offsets()
+            # The scene routes all the auto lines together, once per move:
+            # every line attached to the table asks, the first one is served.
+            if hasattr(scene, 'reroute_on_move'):
+                scene.reroute_on_move()
+            else:
+                self._init_vertices()
+                self._rebuild_path()
             return
 
         from_side, to_side = self._get_sides()
-        new_fp = self.from_table.get_connection_point(from_side)
-        new_tp = self.to_table.get_connection_point(to_side)
+        if self.is_self_reference:
+            # Everything hangs off one table: translate the whole loop with it
+            # so a hand-tuned shape keeps clear of the table body.
+            if self._loop_table_pos is not None:
+                delta = self.from_table.scenePos() - self._loop_table_pos
+                self._vertices = [v + delta for v in self._vertices]
+            else:
+                fp, tp = self._self_loop_anchors(from_side)
+                self._vertices = self._self_loop_vertices(fp, tp, from_side)
+            self._rebuild_path()
+            return
+        # A hand-edited line keeps its anchors where the user left them on
+        # each edge — snapping them back to the middle would stack them on the
+        # anchors of the auto lines.
+        new_fp = self._follow_table(self.from_table, from_side, self._from_rel)
+        new_tp = self._follow_table(self.to_table, to_side, self._to_rel)
 
         # Align adjacent waypoints to maintain orthogonality after table move
         if len(self._vertices) > 2:
@@ -580,6 +943,23 @@ class ERRelationshipLine(QGraphicsPathItem):
         self._vertices[0] = new_fp
         self._vertices[-1] = new_tp
         self._rebuild_path()
+        # R13 — once the move is over, the scene checks this path still holds
+        if hasattr(scene, 'manual_line_moved'):
+            scene.manual_line_moved(self)
+
+    @staticmethod
+    def _follow_table(table, side: str, rel: Optional[QPointF]) -> QPointF:
+        """Anchor on `side` after `table` moved or was resized: same offset
+        along the edge as before, kept on the edge and off its corners."""
+        if rel is None:
+            return table.get_connection_point(side)
+        p = table.scenePos()
+        w, h = table.width, table.height
+        if side in ('left', 'right'):
+            y = max(p.y() + min(5, h / 2), min(p.y() + rel.y(), p.y() + h - min(5, h / 2)))
+            return QPointF(p.x() if side == 'left' else p.x() + w, y)
+        x = max(p.x() + min(5, w / 2), min(p.x() + rel.x(), p.x() + w - min(5, w / 2)))
+        return QPointF(x, p.y() if side == 'top' else p.y() + h)
 
     # =====================================================================
     # Labels
@@ -641,6 +1021,7 @@ class ERRelationshipLine(QGraphicsPathItem):
 
     def hoverEnterEvent(self, event):
         self._hovered = True
+        self._keep_handles()
         if self.scene():
             if not self._read_only:
                 self._sync_drag_points()
@@ -656,15 +1037,17 @@ class ERRelationshipLine(QGraphicsPathItem):
                 f"<span style='color:{pk_color}'><b>{self.to_table.table_name}.{tc}</b></span>"
                 for fc, tc in self.column_pairs
             ]
-            self.scene().relation_hovered.emit(fk_header + "<br>".join(pairs_html))
+            hint = ""
+            if self._user_modified and not self._read_only:
+                from ...core.i18n_bridge import tr
+                hint = f"<br><span style='color:{dim}'>{tr('er_link_manual_hint')}</span>"
+            self.scene().relation_hovered.emit(fk_header + "<br>".join(pairs_html) + hint)
         self.update()
         super().hoverEnterEvent(event)
 
     def hoverLeaveEvent(self, event):
         self._hovered = False
-        for dp in self._drag_points:
-            if not dp.isUnderMouse():
-                dp.setVisible(False)
+        self._schedule_hide()
         if self.scene():
             self.scene().relation_hovered.emit("")
         self.update()
@@ -685,6 +1068,10 @@ class ERRelationshipLine(QGraphicsPathItem):
 
         pen = QPen(color, width)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        if self._blocked:
+            # R8 — no path avoiding the tables exists: the link is drawn, but
+            # dashed, so it is not mistaken for a link to the table it crosses
+            pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(self.path())
@@ -704,6 +1091,14 @@ class ERRelationshipLine(QGraphicsPathItem):
             prev = QPointF(path.elementAt(path.elementCount() - 2).x,
                            path.elementAt(path.elementCount() - 2).y)
             self._draw_arrow(painter, prev, last, color)
+
+            # R13 — a hand-routed link shows its corners as small dots: it is
+            # frozen where the user put it, and should look so
+            if self._user_modified and len(self._vertices) > 2:
+                painter.setPen(QPen(color, 1.5))
+                painter.setBrush(QColor(palette["scene_bg"]))
+                for v in self._vertices[1:-1]:
+                    painter.drawEllipse(v, MANUAL_NODE_RADIUS, MANUAL_NODE_RADIUS)
 
             # Badge with count when multiple FKs are grouped on this line
             if n_pairs >= 2 and hasattr(self, '_mid_seg_center'):

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox, QMessageBox
 )
 from PySide6.QtCore import Qt, Signal, QPointF
-from PySide6.QtGui import QWheelEvent, QKeyEvent, QAction
+from PySide6.QtGui import QWheelEvent, QKeyEvent, QAction, QKeySequence
 
 from ..widgets.toolbar_builder import ToolbarBuilder
 from ..widgets.dialog_helper import DialogHelper
@@ -29,6 +29,12 @@ from .er_diagram.hover_overlay import FKHoverOverlay
 
 import logging
 logger = logging.getLogger(__name__)
+
+# Tree item data roles: UserRole holds the diagram id (diagram nodes only),
+# the two below identify the source of any node (connection / database /
+# diagram) so "New Diagram" can start from whatever is selected.
+_CONN_ROLE = Qt.ItemDataRole.UserRole + 1
+_DB_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
 class ZoomableGraphicsView(QGraphicsView):
@@ -49,17 +55,37 @@ class ZoomableGraphicsView(QGraphicsView):
             super().wheelEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent):
+        if event.matches(QKeySequence.StandardKey.Undo):
+            mgr = self._editing_manager()
+            if mgr is not None:
+                mgr.undo()
+                event.accept()
+                return
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             from .er_diagram.table_item import ERTableItem
-            names = [
-                item.table_name for item in self.scene().selectedItems()
-                if isinstance(item, ERTableItem)
-            ] if self.scene() else []
+            from .er_diagram.group_item import ERGroupItem
+            selected = self.scene().selectedItems() if self.scene() else []
+            names = [item.table_name for item in selected
+                     if isinstance(item, ERTableItem)]
             if names:
                 self.delete_requested.emit(names)
                 event.accept()
                 return
+            groups = [item for item in selected if isinstance(item, ERGroupItem)]
+            mgr = self._editing_manager()
+            if groups and mgr is not None:
+                for g in groups:
+                    mgr.ask_delete_group(g.group_id)
+                event.accept()
+                return
         super().keyPressEvent(event)
+
+    def _editing_manager(self):
+        """The manager, when this view is its editing view (not a preview)."""
+        mgr = self._find_manager()
+        if mgr is not None and getattr(mgr, '_view', None) is self:
+            return mgr
+        return None
 
     def mousePressEvent(self, event):
         """Pan on empty canvas + unfreeze safety net."""
@@ -116,6 +142,12 @@ class ZoomableGraphicsView(QGraphicsView):
             del_action = QAction(tr("er_delete_group"), self)
             del_action.triggered.connect(lambda: self._delete_group(group_hit))
             menu.addAction(del_action)
+            n_inside = len(group_hit._tables_inside())
+            if n_inside and self._editing_manager() is not None:
+                del_all = QAction(tr("er_delete_group_with_tables", count=n_inside), self)
+                del_all.triggered.connect(
+                    lambda: self._delete_group(group_hit, with_tables=True))
+                menu.addAction(del_all)
             menu.exec(event.globalPos())
             event.accept()
             return
@@ -169,12 +201,37 @@ class ZoomableGraphicsView(QGraphicsView):
                 tbl = tbl.parentItem()
             if isinstance(tbl, ERTableItem):
                 menu = QMenu(self)
+                mgr = self._find_manager()
+                if mgr is not None and getattr(mgr, '_view', None) is self:
+                    add_refs = QAction(tr("er_add_referenced_tables"), self)
+                    add_refs.triggered.connect(
+                        lambda: mgr._add_referenced_tables(tbl.table_name))
+                    menu.addAction(add_refs)
+                    menu.addSeparator()
                 action = QAction(tr("er_remove_table"), self)
                 action.triggered.connect(lambda: self.delete_requested.emit([tbl.table_name]))
                 menu.addAction(action)
                 menu.exec(event.globalPos())
                 event.accept()
                 return
+
+        # Right-click on the empty canvas → diagram-level actions
+        mgr = self._editing_manager()
+        if orig is None and mgr is not None and mgr._current_diagram and mgr._scene:
+            at = self.mapToScene(event.pos())
+            menu = QMenu(self)
+            add_group = QAction(tr("er_add_group"), self)
+            add_group.triggered.connect(lambda: mgr._add_group(at=at))
+            menu.addAction(add_group)
+            if mgr.can_undo():
+                menu.addSeparator()
+                undo = QAction(tr("er_undo"), self)
+                undo.setShortcut(QKeySequence.StandardKey.Undo)
+                undo.triggered.connect(mgr.undo)
+                menu.addAction(undo)
+            menu.exec(event.globalPos())
+            event.accept()
+            return
         super().contextMenuEvent(event)
 
     def _find_closest_segment(self, line, scene_pos):
@@ -496,20 +553,13 @@ class ZoomableGraphicsView(QGraphicsView):
                     break
             mgr.mark_dirty()
 
-    def _delete_group(self, group_item):
-        """Remove the group from the scene and the diagram model."""
-        scene = self.scene()
-        if scene is None:
-            return
-        gid = group_item.group_id
-        if hasattr(scene, 'remove_group'):
-            scene.remove_group(gid)
+    def _delete_group(self, group_item, with_tables: bool = False):
+        """Remove the group — and, on request, the tables it frames."""
         mgr = self._find_manager()
-        if mgr and mgr._current_diagram:
-            mgr._current_diagram.groups = [
-                g for g in mgr._current_diagram.groups if g.id != gid
-            ]
-            mgr.mark_dirty()
+        if mgr is not None:
+            mgr.delete_group(group_item.group_id, with_tables=with_tables)
+        elif self.scene() is not None and hasattr(self.scene(), 'remove_group'):
+            self.scene().remove_group(group_item.group_id)
 
     def _find_manager(self):
         """Walk up the parent chain to find the ERDiagramManager."""
@@ -619,7 +669,6 @@ class ERDiagramManager(QWidget):
             "Group FKs", self._toggle_group_fks, icon="link_grouped", return_button=True
         )
         toolbar_builder.add_separator()
-        toolbar_builder.add_button("Add Group", self._add_group, icon="folder")
         toolbar_builder.add_button("Reset Layout", self._reset_layout, icon="refresh")
         toolbar_builder.add_separator()
         toolbar_builder.add_button("Delete", self._delete_diagram, icon="delete")
@@ -712,6 +761,7 @@ class ERDiagramManager(QWidget):
             if cid not in conn_nodes:
                 node = QTreeWidgetItem(self._diagram_tree,
                                        [conn_names.get(cid, "(unknown connection)")])
+                node.setData(0, _CONN_ROLE, cid)
                 if conn_icon:
                     node.setIcon(0, conn_icon)
                 conn_nodes[cid] = node
@@ -723,6 +773,8 @@ class ERDiagramManager(QWidget):
                 key = (cid, diagram.database_name)
                 if key not in db_nodes:
                     node = QTreeWidgetItem(parent, [diagram.database_name])
+                    node.setData(0, _CONN_ROLE, cid)
+                    node.setData(0, _DB_ROLE, diagram.database_name)
                     if db_icon:
                         node.setIcon(0, db_icon)
                     db_nodes[key] = node
@@ -730,6 +782,8 @@ class ERDiagramManager(QWidget):
 
             item = QTreeWidgetItem(parent, [f"{diagram.name} ({len(diagram.tables)} tables)"])
             item.setData(0, Qt.ItemDataRole.UserRole, diagram.id)
+            item.setData(0, _CONN_ROLE, cid)
+            item.setData(0, _DB_ROLE, diagram.database_name or "")
             item.setToolTip(0, diagram.description or diagram.name)
             if diagram_icon:
                 item.setIcon(0, diagram_icon)
@@ -1073,6 +1127,7 @@ class ERDiagramManager(QWidget):
                 mp.from_table, mp.from_column, mp.to_table, mp.to_column,
                 mp.mid_x, mp.mid_y, seq=mp.seq
             )
+        scene.apply_fk_midpoints()
 
         for g in diagram.groups:
             scene.add_group(g.id, g.name, g.x, g.y, g.width, g.height, g.color)
@@ -1130,108 +1185,101 @@ class ERDiagramManager(QWidget):
             self._current_diagram.update_table_position(table_name, x, y)
             self.mark_dirty()
 
-    def _get_active_connection(self):
-        """Get the currently selected connection from the combo, auto-connecting if needed.
+    def _tree_selection_context(self):
+        """(connection_id, database_name) of the node selected in the tree.
 
-        Returns (connection, db_conn) or (None, None) if unavailable.
+        Works for a connection, a database or a diagram node — the roles are
+        set on all three. Returns ("", "") when nothing is selected.
+        """
+        item = self._diagram_tree.currentItem()
+        if item is None:
+            return "", ""
+        return (item.data(0, _CONN_ROLE) or "", item.data(0, _DB_ROLE) or "")
+
+    def _default_new_diagram_source(self, connections):
+        """Connection/database pre-selected in the New Diagram dialog.
+
+        Priority: node selected in the tree, then the connection filter, then
+        the first open connection, then the first configured one.
+        """
+        known = {c.id for c in connections}
+        conn_id, db_name = self._tree_selection_context()
+        if conn_id in known:
+            return conn_id, db_name
+        conn_id = self._conn_combo.currentData()
+        if conn_id in known:
+            return conn_id, ""
+        if self._database_manager:
+            for open_id in self._database_manager.connections:
+                if open_id in known:
+                    return open_id, ""
+        return (connections[0].id if connections else ""), ""
+
+    def _open_schema_loader(self, connection_id: str):
+        """Schema loader on an open (or auto-reconnected) connection.
+
+        Raises RuntimeError with a user-readable message when the connection
+        cannot be established, so the dialog can show it inline.
         """
         config_db = get_config_db()
-        conn_filter = self._conn_combo.currentData()
-
-        if conn_filter:
-            # Specific connection selected
-            db_conn = config_db.get_database_connection(conn_filter)
-            if not db_conn:
-                return None, None
-            connection = self._database_manager.connections.get(conn_filter) if self._database_manager else None
-            if not connection and self._database_manager:
-                # Try to auto-connect
-                connection = self._database_manager.reconnect_database(conn_filter)
-            return connection, db_conn
-
-        # No filter — use first active, or first configured
-        if self._database_manager:
-            for conn_id, conn in self._database_manager.connections.items():
-                db_conn = config_db.get_database_connection(conn_id)
-                if db_conn:
-                    return conn, db_conn
-
-        # Try first configured connection
-        all_conns = config_db.get_business_database_connections()
-        if all_conns and self._database_manager:
-            first = all_conns[0]
-            connection = self._database_manager.reconnect_database(first.id)
-            if connection:
-                return connection, first
-
-        return None, None
+        db_conn = config_db.get_database_connection(connection_id)
+        if not db_conn:
+            raise RuntimeError("Unknown connection.")
+        connection = self._database_manager.connections.get(connection_id)
+        if not connection:
+            connection = self._database_manager.reconnect_database(connection_id)
+        if not connection:
+            raise RuntimeError(f"Cannot connect to '{db_conn.name}'.")
+        loader = SchemaLoaderFactory.create(
+            db_conn.db_type, connection, db_conn.id, db_conn.name or ""
+        )
+        if not loader:
+            raise RuntimeError(f"No schema loader for '{db_conn.db_type}'.")
+        return loader
 
     def _new_diagram(self):
-        """Create a new ER diagram."""
+        """Create a new ER diagram on a connection/database chosen by the user."""
         if not self._confirm_discard_changes():
             return
         if not self._database_manager:
             DialogHelper.warning("Database Manager not available.", parent=self)
             return
 
-        connection, db_conn = self._get_active_connection()
-        if not connection or not db_conn:
+        config_db = get_config_db()
+        connections = config_db.get_business_database_connections()
+        if not connections:
             DialogHelper.warning(
-                "No active connection found.\n"
-                "Connect to a database in the Database Manager first, "
-                "or select a connection in the filter above.",
+                "No database connection configured.\n"
+                "Add a connection in the Database Manager first.",
                 parent=self
             )
             return
 
-        config_db = get_config_db()
+        initial_conn, initial_db = self._default_new_diagram_source(connections)
 
-        # For multi-database servers (SQL Server), ask which database
-        loader = SchemaLoaderFactory.create(
-            db_conn.db_type, connection, db_conn.id, db_conn.name or ""
+        def load_databases(conn_id: str) -> List[str]:
+            return self._open_schema_loader(conn_id).get_databases()
+
+        def load_tables(conn_id: str, db_name: str) -> List[str]:
+            loader = self._open_schema_loader(conn_id)
+            tables = loader.load_tables(db_name) if db_name else loader.load_tables()
+            return [t.metadata.get('table', t.name) for t in tables]
+
+        dialog = NewDiagramDialog(
+            [(c.id, c.name) for c in connections],
+            load_databases, load_tables,
+            initial_connection_id=initial_conn,
+            initial_database=initial_db,
+            parent=self,
         )
-        if not loader:
-            DialogHelper.error("Cannot create schema loader.", parent=self)
-            return
-
-        target_database = ""
-        databases = loader.get_databases()
-        if databases:
-            from PySide6.QtWidgets import QInputDialog
-            db_name, ok = QInputDialog.getItem(
-                self, "Select Database",
-                "Which database?",
-                databases, 0, False
-            )
-            if not ok:
-                return
-            target_database = db_name
-
-        available_tables = []
-        try:
-            if target_database:
-                tables = loader.load_tables(target_database)
-            else:
-                tables = loader.load_tables()
-            available_tables = [t.metadata.get('table', t.name) for t in tables]
-        except Exception as e:
-            logger.error(f"Error loading tables: {e}")
-            DialogHelper.error(f"Error loading tables: {e}", parent=self)
-            return
-
-        if not available_tables:
-            DialogHelper.warning("No tables found.", parent=self)
-            return
-
-        dialog = NewDiagramDialog(available_tables, parent=self)
         if dialog.exec() != NewDiagramDialog.DialogCode.Accepted:
             return
 
         # Create diagram
         diagram = ERDiagram(
             name=dialog.diagram_name,
-            connection_id=db_conn.id,
-            database_name=target_database,
+            connection_id=dialog.connection_id,
+            database_name=dialog.database_name,
             description=dialog.description,
         )
         for table in dialog.selected_tables:
@@ -1273,11 +1321,107 @@ class ERDiagramManager(QWidget):
         if dialog.exec() != TablePickerDialog.DialogCode.Accepted:
             return
 
-        self._collect_scene_state()
+        self._push_undo(added_tables=[t for t in dialog.selected_tables
+                                      if t not in already])
         for table in dialog.selected_tables:
             self._current_diagram.add_table(table)
         self._load_diagram(self._current_diagram.id, model=self._current_diagram)
         self.mark_dirty()
+
+    @staticmethod
+    def referenced_tables(foreign_keys, table_name: str, already) -> List[str]:
+        """Tables `table_name` points to through a FK and that are not in the
+        diagram yet, in FK order, each once."""
+        present = set(already)
+        targets: List[str] = []
+        for fk in foreign_keys:
+            if (fk.from_table == table_name and fk.to_table != table_name
+                    and fk.to_table not in present):
+                present.add(fk.to_table)
+                targets.append(fk.to_table)
+        return targets
+
+    @staticmethod
+    def stack_positions(sizes, x: float, y: float, max_height: float,
+                        gap: float = 30.0, column_gap: float = 80.0):
+        """Positions of boxes of the given (width, height) stacked in columns
+        from (x, y): a column is closed once it reaches `max_height`."""
+        positions, col_x, cur_y, col_w = [], x, y, 0.0
+        for w, h in sizes:
+            if cur_y > y and cur_y + h - y > max_height:
+                col_x += col_w + column_gap
+                cur_y, col_w = y, 0.0
+            positions.append((col_x, cur_y))
+            cur_y += h + gap
+            col_w = max(col_w, w)
+        return positions
+
+    def _status(self, message: str):
+        try:
+            w = self.window()
+            while w is not None and not hasattr(w, 'status_bar'):
+                w = w.parent()
+            if w is not None and hasattr(w, 'status_bar'):
+                w.status_bar.set_message(message)
+        except Exception:
+            pass
+
+    def _add_referenced_tables(self, table_name: str):
+        """Add to the diagram every table `table_name` points to through a FK
+        — e.g. all the dimensions of a fact table, in one go.
+
+        The new tables are stacked to the right of everything already there,
+        level with the source table: nothing existing is moved or covered.
+        """
+        diagram = self._current_diagram
+        if not diagram or not self._scene or not self._database_manager:
+            return
+        config_db = get_config_db()
+        conn = self._database_manager.connections.get(diagram.connection_id)
+        db_conn = config_db.get_database_connection(diagram.connection_id)
+        if not conn or not db_conn:
+            return
+        try:
+            loader = SchemaLoaderFactory.create(
+                db_conn.db_type, conn, db_conn.id, diagram.database_name or db_conn.name)
+            fks = loader.load_foreign_keys([table_name], diagram.database_name)
+        except Exception as e:
+            logger.error(f"Failed to load foreign keys of {table_name}: {e}")
+            DialogHelper.error(f"Cannot load foreign keys: {e}", parent=self)
+            return
+
+        new_tables = self.referenced_tables(fks, table_name, diagram.get_table_names())
+        if not new_tables:
+            self._status(tr("er_no_referenced_tables", table=table_name))
+            return
+
+        self._push_undo(added_tables=new_tables)
+        for name in new_tables:
+            diagram.add_table(name)
+        self._load_diagram(diagram.id, model=diagram)
+        scene = self._scene
+        source = scene.get_table_item(table_name) if scene else None
+        items = [scene.get_table_item(n) for n in new_tables] if scene else []
+        items = [it for it in items if it is not None]
+        if source is None or not items:
+            return
+
+        new_set = set(new_tables)
+        right = max((it.scenePos().x() + it.width
+                     for name, it in scene._table_items.items()
+                     if name not in new_set), default=0.0)
+        top = source.scenePos().y()
+        positions = self.stack_positions(
+            [(it.width, it.height) for it in items],
+            right + 120, top, max(source.height, 600.0))
+        for it, (px, py) in zip(items, positions):
+            it.setPos(px, py)
+        for name, (px, py) in scene.get_table_positions().items():
+            diagram.update_table_position(name, px, py)
+        self._fit_view()
+        self.mark_dirty()
+        self._status(tr("er_referenced_tables_added",
+                        count=len(items), table=table_name))
 
     def _collect_scene_state(self):
         """Fold the scene's current geometry back into the in-memory diagram.
@@ -1343,10 +1487,148 @@ class ERDiagramManager(QWidget):
         """Remove selected tables from the diagram (not from the database)."""
         if not self._current_diagram or not self._scene:
             return
+        self._push_undo(removed_tables=table_names)
         for name in table_names:
             self._scene.remove_table(name)
             self._current_diagram.remove_table(name)
         self.mark_dirty()
+
+    # ------------------------------------------------------------------
+    # Undo (Ctrl+Z) — additions and removals of tables and groups
+    # ------------------------------------------------------------------
+
+    UNDO_DEPTH = 30
+
+    def _push_undo(self, removed_tables=(), removed_groups=(),
+                   added_tables=(), added_groups=()):
+        """Record how to take back the change about to be made.
+
+        Call BEFORE removing anything: what is removed is copied from the
+        diagram as it stands now (positions, sizes, hand-routed links). Only
+        the objects concerned are recorded, so undoing a removal leaves alone
+        whatever was moved since.
+        """
+        import copy
+        diagram = self._current_diagram
+        if not diagram:
+            return
+        self._collect_scene_state()
+        gone = set(removed_tables)
+        gone_groups = set(removed_groups)
+        entry = {
+            'diagram_id': diagram.id,
+            'tables': [copy.deepcopy(t) for t in diagram.tables if t.table_name in gone],
+            'midpoints': [copy.deepcopy(m) for m in diagram.fk_midpoints
+                          if m.from_table in gone or m.to_table in gone],
+            'groups': [copy.deepcopy(g) for g in diagram.groups if g.id in gone_groups],
+            'added_tables': list(added_tables),
+            'added_groups': list(added_groups),
+        }
+        stack = self.__dict__.setdefault('_undo_stack', [])
+        stack.append(entry)
+        del stack[:-self.UNDO_DEPTH]
+
+    def can_undo(self) -> bool:
+        diagram = self._current_diagram
+        stack = self.__dict__.get('_undo_stack') or []
+        return bool(diagram and stack and stack[-1]['diagram_id'] == diagram.id)
+
+    def undo(self):
+        """Take back the last addition or removal of tables or groups."""
+        diagram = self._current_diagram
+        stack = self.__dict__.setdefault('_undo_stack', [])
+        if not diagram or not self._scene:
+            return
+        if stack and stack[-1]['diagram_id'] != diagram.id:
+            stack.clear()  # another diagram was opened since
+        if not stack:
+            self._status(tr("er_nothing_to_undo"))
+            return
+        entry = stack.pop()
+        self._collect_scene_state()
+        self.apply_undo(diagram, entry)
+
+        # Rebuild the scene without losing the user's zoom and position
+        transform = self._view.transform()
+        h = self._view.horizontalScrollBar().value()
+        v = self._view.verticalScrollBar().value()
+        self._load_diagram(diagram.id, model=diagram)
+        self._view.setTransform(transform)
+        self._view.horizontalScrollBar().setValue(h)
+        self._view.verticalScrollBar().setValue(v)
+        self.mark_dirty()
+        self._status(tr("er_undone"))
+
+    @staticmethod
+    def apply_undo(diagram, entry):
+        """Apply an undo entry to the in-memory diagram."""
+        added_tables = set(entry['added_tables'])
+        added_groups = set(entry['added_groups'])
+        if added_tables:
+            diagram.tables = [t for t in diagram.tables
+                              if t.table_name not in added_tables]
+            diagram.fk_midpoints = [m for m in diagram.fk_midpoints
+                                    if m.from_table not in added_tables
+                                    and m.to_table not in added_tables]
+        if added_groups:
+            diagram.groups = [g for g in diagram.groups if g.id not in added_groups]
+        present = {t.table_name for t in diagram.tables}
+        diagram.tables.extend(t for t in entry['tables'] if t.table_name not in present)
+        diagram.fk_midpoints.extend(entry['midpoints'])
+        present_groups = {g.id for g in diagram.groups}
+        diagram.groups.extend(g for g in entry['groups'] if g.id not in present_groups)
+
+    # ------------------------------------------------------------------
+    # Group removal
+    # ------------------------------------------------------------------
+
+    def _tables_in_group(self, group_id: str) -> List[str]:
+        item = self._scene.get_group_item(group_id) if self._scene else None
+        if item is None:
+            return []
+        return [t.table_name for t, _pos in item._tables_inside()]
+
+    def delete_group(self, group_id: str, with_tables: bool = False):
+        """Remove a group frame; with_tables also removes from the diagram the
+        tables it frames (never from the database)."""
+        if not self._current_diagram or not self._scene:
+            return
+        names = self._tables_in_group(group_id) if with_tables else []
+        self._push_undo(removed_tables=names, removed_groups=[group_id])
+        for name in names:
+            self._scene.remove_table(name)
+            self._current_diagram.remove_table(name)
+        self._scene.remove_group(group_id)
+        self._current_diagram.groups = [
+            g for g in self._current_diagram.groups if g.id != group_id
+        ]
+        self.mark_dirty()
+
+    def ask_delete_group(self, group_id: str):
+        """Delete key on a group: alone, or with the tables it frames?"""
+        from PySide6.QtWidgets import QMessageBox
+        if not self._scene or self._scene.get_group_item(group_id) is None:
+            return
+        names = self._tables_in_group(group_id)
+        if not names:
+            self.delete_group(group_id)
+            return
+        item = self._scene.get_group_item(group_id)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr("er_delete_group"))
+        box.setText(tr("er_delete_group_question", name=item.name, count=len(names)))
+        alone = box.addButton(tr("er_delete_group_alone"),
+                              QMessageBox.ButtonRole.AcceptRole)
+        both = box.addButton(tr("er_delete_group_with_tables", count=len(names)),
+                             QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(tr("cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(alone)
+        box.exec()
+        if box.clickedButton() is alone:
+            self.delete_group(group_id)
+        elif box.clickedButton() is both:
+            self.delete_group(group_id, with_tables=True)
 
     def _fit_view(self):
         """Center and zoom to show all tables within the viewport."""
@@ -1409,8 +1691,10 @@ class ERDiagramManager(QWidget):
         except Exception:
             pass
 
-    def _add_group(self):
-        """Create a new visual group frame centered in the current viewport."""
+    def _add_group(self, at=None):
+        """Create a new visual group frame in an empty spot of the diagram:
+        from `at` (scene position of a right-click) when given, else from the
+        top left of the visible area."""
         if not self._current_diagram or not self._scene:
             DialogHelper.warning(tr("er_no_diagram_selected"), parent=self)
             return
@@ -1426,17 +1710,59 @@ class ERDiagramManager(QWidget):
             return
         name = name.strip()
 
-        # Place the group centered on the current viewport
+        # A group moves the tables it frames: created over existing tables it
+        # would capture them at once. It goes where nothing stands.
         view_rect = self._view.mapToScene(self._view.viewport().rect()).boundingRect()
         width, height = 360.0, 240.0
-        x = view_rect.center().x() - width / 2
-        y = view_rect.center().y() - height / 2
+        scene = self._scene
+        obstacles = [(it.scenePos().x(), it.scenePos().y(),
+                      it.scenePos().x() + it.width, it.scenePos().y() + it.height)
+                     for it in scene._table_items.values()]
+        obstacles += [(gx, gy, gx + gw, gy + gh)
+                      for (_gid, _name, gx, gy, gw, gh, _color) in scene.get_groups()]
+        x, y = self.free_spot(
+            width, height,
+            (view_rect.left() if at is None else at.x() - 20,
+             view_rect.top() if at is None else at.y() - 20,
+             view_rect.right(), view_rect.bottom()),
+            obstacles)
 
         group = ERDiagramGroup(name=name, x=x, y=y, width=width, height=height)
-        self._scene.add_group(group.id, group.name, group.x, group.y,
-                              group.width, group.height, group.color)
+        self._push_undo(added_groups=[group.id])
+        item = self._scene.add_group(group.id, group.name, group.x, group.y,
+                                     group.width, group.height, group.color)
+        self._view.ensureVisible(item, 40, 40)
         self._current_diagram.groups.append(group)
         self.mark_dirty()
+
+    @staticmethod
+    def free_spot(width: float, height: float, view, obstacles,
+                  margin: float = 20.0, step: float = 40.0):
+        """Top-left corner for a new width x height frame that covers nothing.
+
+        Looks through the visible area `view` (x0, y0, x1, y1) from its top
+        left, row by row. When the visible area has no room left, the frame
+        goes to the left of everything, level with the top of the diagram.
+        """
+        def free(x, y):
+            return not any(x - margin < o[2] and x + width + margin > o[0] and
+                           y - margin < o[3] and y + height + margin > o[1]
+                           for o in obstacles)
+
+        x0, y0 = view[0] + margin, view[1] + margin
+        y = y0
+        while y + height <= view[3] - margin or y == y0:
+            x = x0
+            while x + width <= view[2] - margin or x == x0:
+                if free(x, y):
+                    return x, y
+                x += step
+            y += step
+        if not obstacles:
+            return x0, y0
+        left = min(o[0] for o in obstacles)
+        top = min(o[1] for o in obstacles)
+        return left - width - 2 * margin, top
 
     def _on_group_geometry_changed(self, group_id: str, x: float, y: float,
                                     w: float, h: float):

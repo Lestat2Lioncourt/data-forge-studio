@@ -658,6 +658,12 @@
     "remind_later": "Rappeler plus tard",
 
     "er_remove_table": "Retirer du diagramme",
+
+    "er_add_referenced_tables": "Ajouter les tables référencées (FK)",
+
+    "er_no_referenced_tables": "Toutes les tables référencées par {table} sont déjà dans le diagramme.",
+
+    "er_referenced_tables_added": "{count} table(s) référencée(s) par {table} ajoutée(s) (non sauvegardé).",
     "er_delete_segment": "Supprimer ce segment",
     "er_split_segment": "Diviser ce segment",
     "er_diagram_saved": "Diagramme enregistré",
@@ -667,12 +673,19 @@
     "er_rename_group": "Renommer le groupe",
     "er_change_color": "Changer la couleur",
     "er_delete_group": "Supprimer le groupe",
+    "er_delete_group_with_tables": "Supprimer le groupe et ses {count} table(s)",
+    "er_delete_group_alone": "Le groupe seul",
+    "er_delete_group_question": "Supprimer le groupe « {name} » ?\n\nIl contient {count} table(s). Elles peuvent rester dans le diagramme ou en être retirées avec lui (rien n'est supprimé de la base).",
+    "er_undo": "Annuler la dernière action",
+    "er_undone": "Dernière action annulée.",
+    "er_nothing_to_undo": "Rien à annuler.",
     "er_group_name_prompt": "Titre du groupe :",
     "er_group_default_name": "Nouveau groupe",
     "er_no_diagram_selected": "Aucun diagramme sélectionné.",
     "er_reset_layout_confirm": "Réinitialiser tout le routage manuel des FK sur ce diagramme ?\nLes tables et les groupes restent en place ; les lignes sont replacées automatiquement.\nLe résultat n'est PAS sauvegardé — utilise Save Diagram pour le garder, ou recharge pour l'annuler.",
     "er_layout_reset_done": "Disposition réinitialisée (non sauvegardée — Save Diagram pour garder).",
     "er_reset_link": "Réinitialiser ce lien",
+    "er_link_manual_hint": "Tracé manuel — clic droit pour le réinitialiser",
     "er_switch_to_edit_title": "Modifier le diagramme",
     "er_switch_to_edit_confirm": "Passer en mode édition du diagramme « {name} » dans les ressources ?\n\nVous quitterez la vue actuelle.",
     "er_edit_diagram": "Modifier le diagramme",

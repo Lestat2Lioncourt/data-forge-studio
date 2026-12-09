@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.22] - 2026-12-09
+
+### Fixed
+- **A diagram link could run behind a table**, which made the diagram read as
+  if other relations existed. On the `fact_Incident` diagram three links out of
+  eighteen did: `dim_User → dim_Site` passed behind two tables and showed up as
+  a `dim_Device_Type → dim_Group` link. The auto-routing knew nothing about the
+  tables standing between the two ends. It now replaces any such path by the
+  cheapest clear one — sliding the anchors into a free corridor, taking the
+  other L, a Z, or a new **U** form going around. A link left without any clear
+  path is drawn dashed
+- **An end segment could not be dragged past the corner of its table**, so a
+  link could not be routed over its own table by hand. The anchor now moves to
+  the adjacent edge, and back
+- **A link leaving a table by an edge the auto-routing would not pick was lost
+  on reload.** The sides of a hand-edited link are now read from its saved
+  waypoints instead of being recomputed
+- **Saved waypoints were replayed one at a time**, so a chain that did not fit
+  as a whole could be accepted truncated, freezing the link on a path nobody
+  drew. Chains saved by the former router (with their stub points) are restored
+  correctly
+- Several L links leaving one edge crossed each other; they are now nested
+- A link could land exactly on the anchor of a straight link or of a
+  hand-edited one; a hand-edited anchor no longer snaps back to the middle of
+  its edge when the table moves
+- A link could end on a segment shorter than its own arrow
+- Removing a table left the drag points and labels of its links in the scene
+- **An L link dragged in front of its own table kept its side anchor** and ran
+  behind the table. The anchor now moves to the edge facing the other table
+  and the link becomes straight
+- **Dragging a link handle also moved the group (or table) left selected by a
+  previous move.** Grabbing a handle now drops the selection
+- **A link handle could sit behind a table and be impossible to grab.** A
+  handle now goes on the visible part of its segment, and the handles stay up
+  for a moment after the mouse leaves the link, so one drawn over a table can
+  still be reached
+
+### Changed
+- "Add Group" left the diagram toolbar for the right-click menu of the empty
+  canvas
+- **A new diagram group appears in an empty spot** — the top left of the
+  visible area when it is free, the nearest free place otherwise — instead of
+  the middle of the view, where it framed the tables standing there and
+  dragged them along when moved
+- Moving a table re-routes the diagram once, instead of once per link attached
+  to the table (14 full passes per mouse move for a table with 14 links)
+
+### Added
+- **Diagram: Ctrl+Z** takes back the last addition or removal of tables or
+  groups (30 levels). Removing a table with the Delete key could not be undone.
+  Only the objects concerned are restored — positions, sizes and hand-routed
+  links included — so what was moved since stays where it is
+- **Diagram: a group can be deleted together with the tables it frames** —
+  second entry on the group's right-click menu; the Delete key on a selected
+  group asks which
+- **Diagram: right-click on the empty canvas** offers "Add group" (created at
+  the click when the place is free) and "Undo"
+- **Diagram: "Add referenced tables (FK)"** on the right-click menu of a table
+  adds every table it points to through a foreign key — a fact table and all
+  its dimensions in one go. The new tables are stacked to the right of the
+  existing ones; nothing already placed is moved
+- **Hand-routed diagram links are now recognisable**: each hand-placed corner
+  shows a small dot, and the hover text says the link can be reset. Nothing
+  told them apart before, so a link that no longer followed the auto-routing
+  looked like a routing bug
+- **A hand-routed link spoiled by a table move goes back to auto-routing** —
+  when the move leaves it running through a table, or crossing more links than
+  it did. A hand-routed link that is still fine is kept as drawn
+- **Workspace export/import carries the ER diagrams**, with their layout
+  (table positions and sizes, groups, hand-routed links). A diagram refers to
+  its connection by name and type; on import it is attached to the matching
+  connection, or skipped and reported when there is none. A diagram whose name
+  already exists on that connection is imported under a suffixed name
+- **New Diagram dialog**: the connection and the database are chosen in the
+  dialog, the table list follows
+- `er_diagram/routing.py` — the path search, as plain geometry without Qt
+- `tests/test_er_routing.py` — the `fact_Incident` layout as a regression case,
+  plus the routing invariants (no link through a table, orthogonality, nesting)
+
 ## [0.6.21] - 2026-08-21
 
 ### Fixed

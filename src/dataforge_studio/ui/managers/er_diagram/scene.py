@@ -5,7 +5,7 @@ ER Diagram Scene - QGraphicsScene orchestrating tables and relationships.
 from typing import Dict, List, Optional, Any
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsItem
 from PySide6.QtGui import QColor
-from PySide6.QtCore import Signal, QObject
+from PySide6.QtCore import Qt, Signal, QObject, QTimer
 
 from .table_item import ERTableItem
 from .relationship_line import ERRelationshipLine
@@ -50,6 +50,18 @@ class ERDiagramScene(QGraphicsScene):
         self._table_items: Dict[str, ERTableItem] = {}  # table_name -> ERTableItem
         self._relationship_lines: List[ERRelationshipLine] = []
         self._group_items: Dict[str, ERGroupItem] = {}  # group_id -> ERGroupItem
+        self._last_route_sig = None  # layout the auto lines were last routed for
+        self._route_cache: Dict[int, dict] = {}  # id(line) -> {situation: route}
+        self._route_incomplete = False  # a budgeted routing left links over
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._settle_routing)
+        # R13 — hand-edited lines whose table moved, checked once the move ends
+        self._manual_moved: Dict[int, ERRelationshipLine] = {}
+        self._manual_timer = QTimer(self)
+        self._manual_timer.setSingleShot(True)
+        self._manual_timer.timeout.connect(self._check_manual_lines)
+        self.routing_changed.connect(self.refresh_manual_baselines)
 
         # Background
         from ...core.theme_bridge import ThemeBridge
@@ -102,10 +114,15 @@ class ERDiagramScene(QGraphicsScene):
             if line.from_table is item or line.to_table is item
         ]
         for line in lines_to_remove:
+            line.detach()  # its drag points and label are scene items too
+            self._route_cache.pop(id(line), None)
             self.removeItem(line)
             self._relationship_lines.remove(line)
 
         self.removeItem(item)
+        # The table no longer stands in anyone's way, and the edges it was
+        # linked to carry fewer anchors
+        self._compute_line_offsets()
 
     def add_relationships(self, foreign_keys: List[ForeignKeyInfo]):
         """Add FK relationship lines. When group_fks is True (default), merges ALL FKs
@@ -187,19 +204,151 @@ class ERDiagramScene(QGraphicsScene):
     # spreads them on its lateral sides instead of crowding a single side.
     LATERAL_SPREAD_MIN = 2
 
-    def _compute_line_offsets(self):
+    # A link forced onto other sides by an obstacle changes the anchor count of
+    # two edges, so the distribution is redone — a bounded number of times.
+    MAX_ROUTING_ROUNDS = 3
+
+    # Time the obstacle search may take per mouse move while a table is being
+    # dragged. A usual diagram needs a fraction of it; a very dense one gets
+    # the links it had no time for routed as soon as the mouse pauses.
+    DRAG_BUDGET_MS = 25
+    SETTLE_DELAY_MS = 120
+
+    def _compute_line_offsets(self, budget_ms=None):
         """Route every auto line: choose sides, place anchors, rebuild paths.
 
-        Implements docs/ER_DIAGRAMS_ROUTING.md — R1 straight > L > Z,
+        Implements docs/ER_DIAGRAMS_ROUTING.md — R1 straight > L > Z > U,
         R2 inclusion-constrained anchors, R3 form/side choice, R4 homogeneous
-        distribution per sub-segment, R5 crossing-free ordering on an edge.
+        distribution per sub-segment, R5 crossing-free ordering on an edge,
+        R8..R10 obstacle avoidance.
+
+        With `budget_ms` the obstacle search stops when the time is spent; the
+        links left over keep their plain path until _settle_routing() runs.
         """
+        import time
+
+        self._last_route_sig = self._layout_signature()
         auto_lines = [ln for ln in self._relationship_lines if not ln._user_modified]
         if not auto_lines:
             return
-        line_sides, pin_coord = self._assign_sides(auto_lines)
-        self._place_anchors(auto_lines, line_sides, pin_coord)
-        self._rebuild_all(auto_lines, line_sides)
+        for ln in auto_lines:
+            ln._blocked = False
+
+        deadline = (time.perf_counter() + budget_ms / 1000.0) if budget_ms else None
+        self._route_incomplete = False
+        forced = {}  # id(line) -> (form, from_side, to_side), set by R8
+        for _ in range(self.MAX_ROUTING_ROUNDS):
+            line_sides, pin_coord = self._assign_sides(auto_lines, forced)
+            self._place_anchors(auto_lines, line_sides, pin_coord, forced)
+            self._rebuild_all(auto_lines, line_sides, forced)
+            if not self._resolve_obstacles(auto_lines, line_sides, forced, deadline):
+                break
+            if deadline is not None and time.perf_counter() > deadline:
+                # Every link has a valid path; only the redistribution of the
+                # edges that gained or lost an anchor is postponed.
+                self._route_incomplete = True
+                break
+
+        if self._route_incomplete:
+            self._settle_timer.start(self.SETTLE_DELAY_MS)
+        else:
+            self._settle_timer.stop()
+
+    def _settle_routing(self):
+        """Finish, without a time limit, what a budgeted routing left over."""
+        if self._route_incomplete:
+            self._compute_line_offsets()
+            self.update()
+
+    def _layout_signature(self):
+        """Everything the auto-routing depends on. Lets a table move be routed
+        once, however many links are attached to the table."""
+        return (
+            tuple((name, t.scenePos().x(), t.scenePos().y(), t.width, t.height)
+                  for name, t in self._table_items.items()),
+            tuple(id(ln) for ln in self._relationship_lines if not ln._user_modified),
+        )
+
+    # ------------------------------------------------------------------
+    # R13 — a hand-edited path a table move has spoiled goes back to auto
+    # ------------------------------------------------------------------
+
+    MANUAL_CHECK_DELAY_MS = 150
+
+    def _manual_state(self, line):
+        """(clean, crossings) of a hand-edited path: does it keep clear of the
+        tables (R8/R9), and how many other links does it cross (R5)."""
+        from . import routing as rt
+
+        path = [(v.x(), v.y()) for v in line._vertices]
+        fr, tr = self._rect(line.from_table), self._rect(line.to_table)
+        fs, ts = rt.side_at(fr, path[0]), rt.side_at(tr, path[-1])
+        others = [self._rect(t) for t in self._table_items.values()
+                  if t is not line.from_table and t is not line.to_table]
+        clean = (fs is not None and ts is not None
+                 and rt.is_clean(path, fs, ts, fr, tr, others))
+        other_paths = [[(v.x(), v.y()) for v in ln._vertices]
+                       for ln in self._relationship_lines
+                       if ln is not line and len(ln._vertices) >= 2]
+        return clean, rt.conflicts(path, other_paths)
+
+    def refresh_manual_baselines(self):
+        """Record the state every hand-edited path is in now: what the user
+        drew, or accepted, is the reference a later table move is judged by."""
+        for ln in self._relationship_lines:
+            if (ln._user_modified and not ln.is_self_reference
+                    and len(ln._vertices) >= 2):
+                ln._manual_base = self._manual_state(ln)
+            else:
+                ln._manual_base = None
+
+    def manual_line_moved(self, line):
+        """A table carrying this hand-edited line moved. The verdict waits
+        for the end of the move: a table dragged across the diagram spoils
+        paths on its way that are fine again where it is dropped."""
+        if self._read_only or line.is_self_reference:
+            return
+        self._manual_moved[id(line)] = line
+        self._manual_timer.start(self.MANUAL_CHECK_DELAY_MS)
+
+    def _check_manual_lines(self, force=False):
+        """R13 — hand a hand-edited link back to the auto-routing when the
+        move left it worse than the user had it: now running through a table
+        (or with an unsound end), or crossing more links than before."""
+        from PySide6.QtWidgets import QApplication
+
+        if not force and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._manual_timer.start(self.MANUAL_CHECK_DELAY_MS)  # still dragging
+            return
+        moved, self._manual_moved = self._manual_moved, {}
+        reverted = []
+        for ln in moved.values():
+            if (not ln._user_modified or ln not in self._relationship_lines
+                    or len(ln._vertices) < 2):
+                continue
+            base = ln._manual_base
+            if base is None:
+                continue
+            clean, crossings = self._manual_state(ln)
+            if (base[0] and not clean) or crossings > base[1]:
+                reverted.append(ln)
+        if reverted:
+            for ln in reverted:
+                ln._user_modified = False
+                ln._from_side = ln._to_side = None
+                ln._init_vertices()
+            self._compute_line_offsets()
+            for ln in self._relationship_lines:
+                ln._rebuild_path()
+            self.update()
+        self.refresh_manual_baselines()
+        return reverted
+
+    def reroute_on_move(self):
+        """Called by every auto line attached to a table that moved or was
+        resized. Only the first call of a given layout does the work."""
+        if self._layout_signature() != self._last_route_sig:
+            self._compute_line_offsets(budget_ms=self.DRAG_BUDGET_MS)
 
     # ------------------------------------------------------------------
     # Geometry helpers
@@ -233,6 +382,8 @@ class ERDiagramScene(QGraphicsScene):
         Returns (from_side, to_side, coord). Only checks feasibility — whether
         the candidate is clean enough to keep is R3.1's job.
         """
+        if ft is tt:
+            return None  # R7 — a self-reference is never a straight link
         fp, tp = ft.scenePos(), tt.scenePos()
         fx0, fx1 = fp.x(), fp.x() + ft.width
         fy0, fy1 = fp.y(), fp.y() + ft.height
@@ -274,6 +425,28 @@ class ERDiagramScene(QGraphicsScene):
         return ('bottom' if tcy > fcy else 'top',
                 'left' if tcx > fcx else 'right')
 
+    def _self_loop_side(self, line, auto_lines):
+        """R7 — edge carrying a self-loop: the lateral side facing the fewer
+        other tables linked to this one, right on a tie."""
+        table = line.from_table
+        cx = table.scenePos().x() + table.width / 2
+        left = right = 0
+        for ln in auto_lines:
+            if ln is line or ln.is_self_reference:
+                continue
+            if ln.from_table is table:
+                other = ln.to_table
+            elif ln.to_table is table:
+                other = ln.from_table
+            else:
+                continue
+            ocx = other.scenePos().x() + other.width / 2
+            if ocx < cx:
+                left += 1
+            else:
+                right += 1
+        return 'left' if left < right else 'right'
+
     def _distribution_ok(self, coord, table, side, n_anchors):
         """R3.1 — is `coord` far enough from both ends of the edge?
 
@@ -291,8 +464,11 @@ class ERDiagramScene(QGraphicsScene):
     # R1 / R2 / R3 — side assignment
     # ------------------------------------------------------------------
 
-    def _assign_sides(self, auto_lines):
+    def _assign_sides(self, auto_lines, forced=None):
         """Choose the form and the two sides of every auto line.
+
+        `forced` holds the links an obstacle pushed onto other sides (R8):
+        their sides are taken as given.
 
         Straight candidates are accepted optimistically, then demoted to an L
         when they would push an anchor into a corner (R3.1). That test needs
@@ -305,6 +481,8 @@ class ERDiagramScene(QGraphicsScene):
         """
         from collections import defaultdict
 
+        forced = forced or {}
+
         # Pairs carrying many composite FKs keep the legacy spread across two
         # sides of the target — see _assign_sides_multi_fk.
         pair_lines = defaultdict(list)
@@ -313,7 +491,7 @@ class ERDiagramScene(QGraphicsScene):
         multi_fk_sides = {}
         simple_lines = []
         for lines in pair_lines.values():
-            if len(lines) >= 5:
+            if len(lines) >= 5 and not lines[0].is_self_reference:
                 multi_fk_sides.update(self._assign_sides_multi_fk(lines))
             else:
                 simple_lines.extend(lines)
@@ -325,12 +503,21 @@ class ERDiagramScene(QGraphicsScene):
 
         candidate = {id(ln): self._straight_candidate(ln.from_table, ln.to_table)
                      for ln in simple_lines}
-        keep_straight = {id(ln): candidate[id(ln)] is not None for ln in simple_lines}
+        keep_straight = {id(ln): (candidate[id(ln)] is not None
+                                  and id(ln) not in forced)
+                         for ln in simple_lines}
+
+        loop_side = {id(ln): self._self_loop_side(ln, auto_lines)
+                     for ln in simple_lines if ln.is_self_reference}
 
         def build():
             sides, pins = dict(multi_fk_sides), {}
             for ln in simple_lines:
-                if keep_straight[id(ln)]:
+                if ln.is_self_reference:
+                    fs = ts = loop_side[id(ln)]
+                elif id(ln) in forced:
+                    _, fs, ts = forced[id(ln)]
+                elif keep_straight[id(ln)]:
                     fs, ts, coord = candidate[id(ln)]
                     pins[id(ln)] = coord
                 else:
@@ -340,6 +527,11 @@ class ERDiagramScene(QGraphicsScene):
                                            horizontal_first)
                 sides[id(ln)] = (fs, ts)
                 ln._from_side, ln._to_side = fs, ts
+            for ln in auto_lines:
+                if id(ln) in forced and id(ln) in multi_fk_sides:
+                    _, fs, ts = forced[id(ln)]
+                    sides[id(ln)] = (fs, ts)
+                    ln._from_side, ln._to_side = fs, ts
             return sides, pins
 
         def demote(sides, pins):
@@ -447,22 +639,33 @@ class ERDiagramScene(QGraphicsScene):
     # R2 / R4 / R5 — anchor placement
     # ------------------------------------------------------------------
 
-    def _place_anchors(self, auto_lines, line_sides, pin_coord):
+    def _place_anchors(self, auto_lines, line_sides, pin_coord, forced=None):
         """Place both endpoints of every auto line on their table edges.
 
         Parallel-sided links (straight / Z) keep the master-slave scheme: the
         busier edge lays its anchors out and the other end matches that
         coordinate. Perpendicular links (L) have their anchors on two different
         axes, so each end is laid out independently on its own edge.
+
+        R12 — an edge accounts for every anchor it carries: the far end of a
+        straight link and the anchors of hand-edited lines are not laid out
+        here, but they reserve their place (`fixed`) so nothing lands on them.
         """
         from collections import defaultdict
+        from . import routing as rt
 
+        forced = forced or {}
         id_to_table = {id(t): t for t in self._table_items.values()}
 
+        # A self-loop has both anchors on one edge: they are laid out as two
+        # independent entries of that edge (R7), never as master/slave. So is
+        # a link rerouted around an obstacle (R8): its two anchors are free.
         parallel = {}
         for ln in auto_lines:
             fs, ts = line_sides[id(ln)]
-            parallel[id(ln)] = (fs in ('left', 'right')) == (ts in ('left', 'right'))
+            parallel[id(ln)] = (not ln.is_self_reference and
+                                id(ln) not in forced and
+                                (fs in ('left', 'right')) == (ts in ('left', 'right')))
 
         counts = defaultdict(int)
         for ln in auto_lines:
@@ -491,29 +694,66 @@ class ERDiagramScene(QGraphicsScene):
                 edge_entries[(id(ln.from_table), fs)].append((ln, True))
                 edge_entries[(id(ln.to_table), ts)].append((ln, False))
 
+        # Places reserved on an edge by anchors this pass does not lay out
+        fixed = defaultdict(list)  # (table_id, side) -> [coord]
+        for ln in auto_lines:
+            if parallel[id(ln)] and id(ln) in pin_coord:
+                fs, ts = line_sides[id(ln)]
+                if master_is_from[id(ln)]:
+                    fixed[(id(ln.to_table), ts)].append(pin_coord[id(ln)])
+                else:
+                    fixed[(id(ln.from_table), fs)].append(pin_coord[id(ln)])
+        for ln in self._relationship_lines:
+            if not ln._user_modified or len(ln._vertices) < 2:
+                continue
+            for tbl, v in ((ln.from_table, ln._vertices[0]),
+                           (ln.to_table, ln._vertices[-1])):
+                pt = (v.x(), v.y())
+                side = rt.side_at(self._rect(tbl), pt)
+                if side is not None:
+                    fixed[(id(tbl), side)].append(rt.coord_of(side, pt))
+
         for (tid, side), entries in edge_entries.items():
             table = id_to_table.get(tid)
             if table is not None:
-                self._layout_edge(table, side, entries, pin_coord)
+                self._layout_edge(table, side, entries, pin_coord, line_sides,
+                                  fixed.get((tid, side), ()))
 
         self._place_slaves(auto_lines, line_sides, parallel, master_is_from)
 
-    def _layout_edge(self, table, side, entries, pin_coord):
-        """R2 + R4 + R5 — place all the anchors carried by one edge.
+    @staticmethod
+    def _rect(table):
+        """(x0, y0, x1, y1) of a table in scene coordinates."""
+        p = table.scenePos()
+        return (p.x(), p.y(), p.x() + table.width, p.y() + table.height)
+
+    def _layout_edge(self, table, side, entries, pin_coord, line_sides=None,
+                     fixed=()):
+        """R2 + R4 + R5 + R11 — place all the anchors carried by one edge.
 
         Constrained anchors (straight links, R2) go to their imposed coordinate
         and split the edge into sub-segments; the remaining anchors spread
-        homogeneously inside each sub-segment (R4). The ordering along the edge
-        follows the direction of the far end, so links sharing an edge do not
-        cross (R5).
+        homogeneously inside each sub-segment (R4), around the places already
+        reserved by `fixed` (R12).
+
+        R11 — the ordering along the edge follows the path, not just the
+        direction of the far table. An L bends towards one end of the edge:
+        the L's bending the same way are nested, the one with the nearest bend
+        outermost, so they never cross each other nor the links going straight
+        ahead, which keep the middle of the edge.
         """
         from math import atan2
         from PySide6.QtCore import QPointF as _QPointF
 
+        line_sides = line_sides or {}
         pos = table.scenePos()
         w, h = table.width, table.height
         start, end = self._span(table, side)
         cx, cy = pos.x() + w / 2, pos.y() + h / 2
+        lateral = side in ('left', 'right')
+        # Coordinate of this edge along its normal
+        edge_at = {'left': pos.x(), 'right': pos.x() + w,
+                   'top': pos.y(), 'bottom': pos.y() + h}[side]
 
         def other_end(entry):
             ln, is_from = entry
@@ -524,14 +764,29 @@ class ERDiagramScene(QGraphicsScene):
             return atan2(ot.scenePos().y() + ot.height / 2 - cy,
                          ot.scenePos().x() + ot.width / 2 - cx)
 
-        if side == 'top':
-            entries.sort(key=lambda e: (angle(e), e[0].fk_name or ''))
-        elif side == 'bottom':
-            entries.sort(key=lambda e: (-angle(e), e[0].fk_name or ''))
-        else:
-            entries.sort(key=lambda e: (other_end(e).scenePos().y()
-                                        + other_end(e).height / 2,
-                                        e[0].fk_name or ''))
+        def order_key(entry):
+            ln, is_from = entry
+            ot = other_end(entry)
+            ocx = ot.scenePos().x() + ot.width / 2
+            ocy = ot.scenePos().y() + ot.height / 2
+            sides = line_sides.get(id(ln))
+            far_side = None
+            if sides and not ln.is_self_reference:
+                far_side = sides[1] if is_from else sides[0]
+            name = ln.fk_name or ''
+            # An L whose far end sits on a perpendicular side bends along this
+            # edge: towards its start when the far side is 'bottom' / 'right'
+            # (the far table lies before us), towards its end otherwise.
+            if far_side is not None and (far_side in ('left', 'right')) != lateral:
+                reach = abs((ocx if lateral else ocy) - edge_at)
+                if far_side in ('bottom', 'right'):
+                    return (0, reach, name)
+                return (2, -reach, name)
+            if lateral:
+                return (1, ocy, name)
+            return (1, angle(entry) if side == 'top' else -angle(entry), name)
+
+        entries.sort(key=order_key)
 
         def set_pos(entry, coord):
             ln, is_from = entry
@@ -570,9 +825,24 @@ class ERDiagramScene(QGraphicsScene):
             m = len(s_entries)
             if m == 0:
                 continue
-            step = (s_end - s_start) / (m + 1)
-            for i, e in enumerate(s_entries):
-                set_pos(e, s_start + step * (i + 1))
+            # R12 — reserved places cut the sub-segment further; its anchors
+            # are shared between the pieces in proportion to their length.
+            cuts = sorted(c for c in fixed if s_start + 1 < c < s_end - 1)
+            bounds = [s_start] + cuts + [s_end]
+            pieces = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+            total = (s_end - s_start) or 1.0
+            shares = [m * (b - a) / total for a, b in pieces]
+            alloc = [int(s) for s in shares]
+            by_remainder = sorted(range(len(pieces)),
+                                  key=lambda i: shares[i] - alloc[i], reverse=True)
+            for i in by_remainder[:m - sum(alloc)]:
+                alloc[i] += 1
+            k = 0
+            for (a, b), n in zip(pieces, alloc):
+                step = (b - a) / (n + 1)
+                for j in range(n):
+                    set_pos(s_entries[k], a + step * (j + 1))
+                    k += 1
 
     def _place_slaves(self, auto_lines, line_sides, parallel, master_is_from):
         """Parallel links only — the non-master end matches its master's
@@ -607,16 +877,20 @@ class ERDiagramScene(QGraphicsScene):
     # Path regeneration
     # ------------------------------------------------------------------
 
-    def _rebuild_all(self, auto_lines, line_sides):
+    def _rebuild_all(self, auto_lines, line_sides, forced=None):
         """Regenerate intermediate vertices and repaint every auto line.
 
         Z-paths sharing the same pair and sides get their middle segment
-        staggered so they do not overlap.
+        staggered so they do not overlap. Links rerouted around an obstacle
+        are skipped: _resolve_obstacles draws them.
         """
         from collections import defaultdict
 
+        forced = forced or {}
         zpath_groups = defaultdict(list)
         for ln in auto_lines:
+            if id(ln) in forced:
+                continue
             fs, ts = line_sides[id(ln)]
             if (fs in ('left', 'right')) == (ts in ('left', 'right')):
                 zpath_groups[(id(ln.from_table), id(ln.to_table), fs, ts)].append(ln)
@@ -648,13 +922,169 @@ class ERDiagramScene(QGraphicsScene):
                     else (0.2 + i * 0.6 / (n - 1))
 
         for ln in auto_lines:
-            if len(ln._vertices) == 2:
+            if id(ln) in forced:
+                continue
+            if len(ln._vertices) == 2 and not ln.is_self_reference:
                 a, b = ln._vertices[0], ln._vertices[1]
                 if abs(a.x() - b.x()) < 1 or abs(a.y() - b.y()) < 1:
                     ln._rebuild_path()
                     continue
             ln.rebuild_intermediates(mid_ratio=mid_ratio.get(id(ln), 0.5))
             ln._rebuild_path()
+
+    # ------------------------------------------------------------------
+    # R8 / R9 / R10 — obstacle avoidance
+    # ------------------------------------------------------------------
+
+    def _resolve_obstacles(self, auto_lines, line_sides, forced, deadline=None):
+        """Reroute every auto line whose path runs through a table.
+
+        The default routing above ignores the other tables. Here each dirty
+        path is replaced by the cheapest clean one (routing.find_route):
+        sliding its anchors into a free corridor, taking the other L, a Z, or
+        a U going around. A line left without any clean path is flagged
+        `_blocked` and drawn dashed — moving a table is then the user's call.
+
+        Returns True when a link changed sides, i.e. the anchor distribution
+        of the edges involved has to be redone.
+        """
+        import time
+        from PySide6.QtCore import QPointF as _QPointF
+        from . import routing as rt
+
+        rects = {id(t): self._rect(t) for t in self._table_items.values()}
+
+        def pts(ln):
+            return [(v.x(), v.y()) for v in ln._vertices]
+
+        paths = {id(ln): pts(ln) for ln in self._relationship_lines
+                 if len(ln._vertices) >= 2}
+
+        def anchors_in_use(skip):
+            """(table_id, side) -> coordinates held by the other links."""
+            used = {}
+            for ln in self._relationship_lines:
+                if ln is skip or id(ln) not in paths:
+                    continue
+                p = paths[id(ln)]
+                for tbl, pt in ((ln.from_table, p[0]), (ln.to_table, p[-1])):
+                    side = rt.side_at(rects[id(tbl)], pt)
+                    if side is not None:
+                        used.setdefault((id(tbl), side), []).append(
+                            rt.coord_of(side, pt))
+            return used
+
+        sides_changed = False
+        for ln in auto_lines:
+            if ln.is_self_reference or id(ln) not in paths:
+                continue
+            fr, tr = rects[id(ln.from_table)], rects[id(ln.to_table)]
+            others = [r for tid, r in rects.items()
+                      if tid not in (id(ln.from_table), id(ln.to_table))]
+            fs, ts = line_sides[id(ln)]
+            path = paths[id(ln)]
+            was_forced = id(ln) in forced
+
+            if not was_forced and rt.is_clean(path, fs, ts, fr, tr, others):
+                continue
+
+            used = anchors_in_use(ln)
+            taken = {}
+            for side in rt.SIDES:
+                taken[('f', side)] = used.get((id(ln.from_table), side), ())
+                taken[('t', side)] = used.get((id(ln.to_table), side), ())
+            prefer = {('f', fs): rt.coord_of(fs, path[0]),
+                      ('t', ts): rt.coord_of(ts, path[-1])}
+            other_paths = [p for lid, p in paths.items() if lid != id(ln)]
+
+            if len(path) == 2 and not was_forced:
+                # A straight link stays straight if it can be aimed elsewhere
+                forms = [rt.FORM_STRAIGHT, rt.FORM_L, rt.FORM_Z, rt.FORM_U]
+            else:
+                # An L was preferred to a straight link on purpose (R3.1):
+                # the straight link only comes back as a last resort.
+                forms = [rt.FORM_L, rt.FORM_Z, rt.FORM_U, rt.FORM_STRAIGHT]
+
+            def search(allowed, only=None):
+                """Best route, first keeping clear of the anchors in use, then
+                ignoring them: a better form whose anchor lands close to
+                another one is worth taking, since changing sides triggers a
+                new distribution of the edge, which spaces them out."""
+                best = None
+                for tk in (taken, {}):
+                    for pad in (rt.CLEARANCE, rt.TOUCH):
+                        r = rt.find_route(fr, tr, others, prefer, tk, other_paths,
+                                          allowed, only=only, pad=pad,
+                                          explored=explored)
+                        if r is not None:
+                            if best is None or r[0] < best[0]:
+                                best = r
+                            break
+                    if best is not None and best[0] == 0:
+                        break
+                return best
+
+            # The answer only depends on the two tables, the default path and
+            # the tables the search looked at: those standing between the two
+            # ends, plus — only if a U had to be tried — those within its
+            # reach. While a table is dragged, the links it does not concern
+            # are served from the previous mouse move.
+            box = (min(fr[0], tr[0]), min(fr[1], tr[1]),
+                   max(fr[2], tr[2]), max(fr[3], tr[3]))
+
+            def tables_in(b):
+                return tuple(r for r in others
+                             if r[0] < b[2] and r[2] > b[0]
+                             and r[1] < b[3] and r[3] > b[1])
+
+            key = (fr, tr, tuple(path), fs, ts, forced.get(id(ln)),
+                   tables_in(rt.grow(box, rt.CLEARANCE)))
+            memo = self._route_cache.setdefault(id(ln), {})
+            cached = memo.get(key)
+            if cached is not None and (cached[1] is None or cached[1] ==
+                                       tables_in(rt.grow(box, rt.U_REACH))):
+                result = cached[0]
+            elif (deadline is not None and not was_forced
+                  and time.perf_counter() > deadline):
+                # Out of time for this mouse move: the link keeps its plain
+                # path for now, _settle_routing() will come back to it.
+                self._route_incomplete = True
+                continue
+            else:
+                explored = set()
+                result = None
+                if was_forced:
+                    form, ffs, fts = forced[id(ln)]
+                    result = search([form], only=(ffs, fts))
+                if result is None:
+                    result = search(forms)
+                if len(memo) >= 8:
+                    memo.clear()
+                far = (tables_in(rt.grow(box, rt.U_REACH))
+                       if rt.FORM_U in explored else None)
+                memo[key] = (result, far)
+            if result is None:
+                if was_forced:
+                    # Its custom geometry is gone: fall back to a plain path
+                    del forced[id(ln)]
+                    sides_changed = True
+                    ln._from_side = ln._to_side = None
+                    ln._init_vertices()
+                    ln._rebuild_path()
+                    paths[id(ln)] = pts(ln)
+                ln._blocked = True
+                continue
+
+            _, form, nfs, nts, new_path = result
+            ln._vertices = [_QPointF(x, y) for x, y in new_path]
+            ln._from_side, ln._to_side = nfs, nts
+            ln._rebuild_path()
+            paths[id(ln)] = new_path
+            line_sides[id(ln)] = (nfs, nts)
+            if (nfs, nts) != (fs, ts) and forced.get(id(ln)) != (form, nfs, nts):
+                forced[id(ln)] = (form, nfs, nts)
+                sides_changed = True
+        return sides_changed
 
 
     def auto_layout(self):
@@ -723,21 +1153,42 @@ class ERDiagramScene(QGraphicsScene):
     def set_fk_midpoint(self, from_table: str, from_column: str,
                         to_table: str, to_column: str,
                         mid_x: float, mid_y: float, seq: int = 0):
-        """Append a waypoint (at position seq) to a FK line."""
+        """Record a saved waypoint (at position seq) of a FK line.
+
+        Nothing is drawn yet: a chain only makes sense as a whole, and
+        replaying it one waypoint at a time let a truncated chain be accepted
+        as if the user had drawn it. Call apply_fk_midpoints() once every
+        waypoint is recorded.
+        """
         from PySide6.QtCore import QPointF
         for line in self._relationship_lines:
             if (line.from_table.table_name == from_table and
                 line.from_column == from_column and
                 line.to_table.table_name == to_table and
                 line.to_column == to_column):
-                if not hasattr(line, '_pending_waypoints'):
+                if not getattr(line, '_pending_waypoints', None):
                     line._pending_waypoints = []
                 while len(line._pending_waypoints) <= seq:
                     line._pending_waypoints.append(None)
                 line._pending_waypoints[seq] = QPointF(mid_x, mid_y)
-                applied = [p for p in line._pending_waypoints if p is not None]
-                line.set_waypoints(applied)
                 return
+
+    def apply_fk_midpoints(self):
+        """Restore the recorded waypoint chains, then route the remaining auto
+        lines around the anchors the restored ones occupy."""
+        restored = False
+        for line in self._relationship_lines:
+            pending = getattr(line, '_pending_waypoints', None)
+            if not pending:
+                continue
+            line._pending_waypoints = []
+            if any(p is None for p in pending):
+                continue  # a hole in the sequence: the chain is not trustworthy
+            line.set_waypoints(pending)
+            restored = restored or line._user_modified
+        if restored:
+            self._compute_line_offsets()
+        self.refresh_manual_baselines()
 
     def reset_line_routing(self, line):
         """Clear manual geometry/overrides for one FK line and let auto-layout redo it."""
@@ -817,6 +1268,12 @@ class ERDiagramScene(QGraphicsScene):
         self._table_items.clear()
         self._relationship_lines.clear()
         self._group_items.clear()
+        self._route_cache.clear()
+        self._last_route_sig = None
+        self._route_incomplete = False
+        self._settle_timer.stop()
+        self._manual_timer.stop()
+        self._manual_moved = {}
         self.clear()
 
     # ------------------------------------------------------------------

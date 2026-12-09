@@ -1735,7 +1735,8 @@ class WorkspaceManager(QWidget):
                 include_rootfolders=True,
                 include_queries=True,
                 include_scripts=True,
-                include_jobs=True
+                include_jobs=True,
+                include_diagrams=True
             )
             save_export_to_file(export_data, filepath)
 
@@ -1766,7 +1767,7 @@ class WorkspaceManager(QWidget):
             ws_name = import_data.get("workspace", {}).get("name", "Imported Workspace")
             conflict = check_workspace_conflict(ws_name)
 
-            mode = ImportConflictMode.CREATE_NEW
+            mode = ImportConflictMode.RENAME
             if conflict:
                 from PySide6.QtWidgets import QMessageBox
                 result = QMessageBox.question(

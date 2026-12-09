@@ -85,6 +85,34 @@ Pour enrichir un diagramme existant :
 
 Les nouvelles tables sont ajoutees et les FK detectees automatiquement.
 
+### Ajouter toutes les tables referencees par une table
+
+Pour representer un datamart autour d'une table de faits :
+
+1. Clic droit sur la table (par exemple la table de faits)
+2. Choisissez **Ajouter les tables referencees (FK)**
+
+Toutes les tables pointees par une FK de cette table, et absentes du diagramme,
+sont ajoutees d'un coup. Elles sont empilees a droite des tables existantes, a
+la hauteur de la table d'origine : rien de ce qui est deja place ne bouge. Il
+reste a les disposer, puis a sauvegarder.
+
+---
+
+## Groupes, suppression et annulation
+
+- **Ajouter un groupe** : clic droit dans une zone vide du diagramme →
+  **Ajouter un groupe**. Le cadre apparait a l'endroit du clic s'il est libre,
+  sinon a la premiere place libre.
+- **Retirer une table** : selectionnez-la et appuyez sur **Suppr** (ou clic
+  droit → **Retirer du diagramme**). Rien n'est supprime de la base.
+- **Supprimer un groupe** : clic droit sur le groupe → **Supprimer le groupe**
+  (le cadre seul) ou **Supprimer le groupe et ses N table(s)**. Avec la touche
+  **Suppr** sur un groupe selectionne, le choix est propose.
+- **Annuler** : **Ctrl+Z** annule le dernier ajout ou retrait de tables ou de
+  groupes (jusqu'a 30 actions). Les deplacements et les ajustements de liens
+  ne sont pas concernes : ce qui a ete deplace depuis reste en place.
+
 ---
 
 ## Exporter

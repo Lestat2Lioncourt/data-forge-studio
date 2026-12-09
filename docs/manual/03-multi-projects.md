@@ -121,13 +121,16 @@ Pour partager une configuration de workspace avec un collegue ou la sauvegarder 
 
 1. **Clic droit** sur le workspace > **Exporter**
 2. Choisissez l'emplacement du fichier JSON
-3. Le fichier contient toutes les connexions, dossiers et requetes du workspace
+3. Le fichier contient toutes les connexions, dossiers, requetes, scripts, jobs et diagrammes ER du workspace
+   - Les diagrammes sont exportes avec leur mise en page (position et taille des tables, groupes, lignes retouchees). Le destinataire peut la garder ou reorganiser les tables.
+   - Un diagramme reference sa connexion par **nom et type**, pas par identifiant : a l'import, il est rattache a la connexion de meme nom et meme type (creee par l'import ou deja presente). Sans correspondance, le diagramme est ignore et signale dans le resume.
 
 ### Import
 
 1. Cliquez sur **Importer** dans la barre d'outils du Workspace Manager
 2. Selectionnez le fichier JSON
 3. En cas de conflit de nom, choisissez le mode de resolution (ecraser, renommer, ignorer)
+4. Un diagramme dont le nom existe deja sur la meme connexion est importe sous un nom suffixe `(importé N)`
 
 ---
 
